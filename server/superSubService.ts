@@ -1,4 +1,5 @@
 import axios from "axios";
+import QRCode from "qrcode";
 import { BotUser, SuperSubscriptionPurchase, UsedTransaction } from "./db.js";
 
 export const SUPER_SUB_MAX_SLOTS = 3;
@@ -11,6 +12,31 @@ export const SUPER_SUB_PRODUCT_ID = "super_subscription";
 export function generateUniquePaymentPurpose(prefix = "ENX"): string {
   const num = Math.floor(10000 + Math.random() * 90000);
   return `${prefix}${num}`;
+}
+
+export function buildFamPayUpiString(params: {
+  upiId?: string;
+  payeeName?: string;
+  amount?: number;
+  purpose?: string;
+}): { upiString: string; purpose: string } {
+  const pa = String(params.upiId || FAMPAY_UPI_ID).trim() || FAMPAY_UPI_ID;
+  const pn = String(params.payeeName || "Encore XOSINT").trim() || "Encore XOSINT";
+  const cleanPurpose = String(params.purpose || "").trim() || generateUniquePaymentPurpose("ENX");
+  const amtNum = Number(params.amount);
+  const amPart = Number.isFinite(amtNum) && amtNum > 0 ? `&am=${amtNum.toFixed(2)}` : "";
+  const encodedPurpose = encodeURIComponent(cleanPurpose);
+  const upiString = `upi://pay?pa=${pa}&pn=${encodeURIComponent(pn)}${amPart}&cu=INR&tr=${encodedPurpose}&tn=${encodedPurpose}`;
+  return { upiString, purpose: cleanPurpose };
+}
+
+export async function buildFamPayQrBuffer(upiString: string): Promise<Buffer> {
+  return await QRCode.toBuffer(upiString, {
+    type: "png",
+    width: 360,
+    margin: 2,
+    errorCorrectionLevel: "M",
+  });
 }
 
 export interface SuperSubCacheState {
@@ -97,10 +123,20 @@ export function getEffectiveCommandDailyLimit(
 }
 
 export function buildSuperSubUpiQrUrl(purpose?: string): { upiString: string; qrCodeUrl: string; purpose: string } {
-  const cleanPurpose = String(purpose || "").trim() || generateUniquePaymentPurpose("ENX");
-  const upiString = `upi://pay?pa=${FAMPAY_UPI_ID}&pn=ENCORE_XOSINT_SuperSub&am=${SUPER_SUB_PRICE}&cu=INR&tn=${encodeURIComponent(cleanPurpose)}`;
+  const { upiString, purpose: cleanPurpose } = buildFamPayUpiString({
+    upiId: FAMPAY_UPI_ID,
+    payeeName: "Encore XOSINT",
+    amount: SUPER_SUB_PRICE,
+    purpose,
+  });
   const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiString)}`;
   return { upiString, qrCodeUrl, purpose: cleanPurpose };
+}
+
+export async function buildSuperSubUpiQrBuffer(purpose?: string): Promise<{ upiString: string; qrBuffer: Buffer; qrCodeUrl: string; purpose: string }> {
+  const base = buildSuperSubUpiQrUrl(purpose);
+  const qrBuffer = await buildFamPayQrBuffer(base.upiString);
+  return { ...base, qrBuffer };
 }
 
 function parseFamPayAmount(val: any): number {

@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
+import { buildUpiPayUrl, useLocalQrDataUrl } from '../utils/upiQr';
 import {
   ArrowLeft,
   Wallet,
@@ -518,23 +519,25 @@ export function Shop() {
 
   const parsedDepositAmount = Math.max(1, Number(depositAmount) || 0);
   const depositUpiHandle = superSubStatus?.upiId || 'send2ayush@fam';
-  const depositUpiUrl = `upi://pay?pa=${depositUpiHandle}&pn=ENCORE_XOSINT_Wallet&am=${parsedDepositAmount}&cu=INR&tn=${encodeURIComponent(
-    depositPurpose
-  )}`;
-  const depositQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
-    depositUpiUrl
-  )}`;
+  const depositUpiUrl = buildUpiPayUrl({
+    upiId: depositUpiHandle,
+    payeeName: 'Encore XOSINT',
+    amount: parsedDepositAmount,
+    purpose: depositPurpose,
+  });
+  const depositQrUrl = useLocalQrDataUrl(depositUpiUrl);
 
   const isSuperSubCheckout = checkoutItem?.kind === 'super_sub';
   const activeUpiHandle = superSubStatus?.upiId || 'send2ayush@fam';
   const checkoutUpiUrl = checkoutItem
-    ? `upi://pay?pa=${activeUpiHandle}&pn=${
-        isSuperSubCheckout ? 'ENCORE_XOSINT_SuperSub' : 'ENCORE_XOSINT_Shop'
-      }&am=${checkoutItem.price}&cu=INR&tn=${encodeURIComponent(checkoutPurpose)}`
+    ? buildUpiPayUrl({
+        upiId: activeUpiHandle,
+        payeeName: 'Encore XOSINT',
+        amount: checkoutItem.price,
+        purpose: checkoutPurpose,
+      })
     : '';
-  const checkoutQrUrl = checkoutUpiUrl
-    ? `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(checkoutUpiUrl)}`
-    : '';
+  const checkoutQrUrl = useLocalQrDataUrl(checkoutUpiUrl);
 
   const sortedPurchaseHistory = useMemo(() => {
     const list = Array.isArray(user?.purchaseHistory) ? user.purchaseHistory : [];
@@ -1166,6 +1169,10 @@ export function Shop() {
                       <span>Open in UPI App</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      If your UPI app leaves the note empty after scanning, paste{' '}
+                      <code className="font-mono font-bold text-slate-700">{depositPurpose}</code> into the payment note.
+                    </p>
                   </div>
                 </div>
 
@@ -1646,6 +1653,10 @@ export function Shop() {
                       <span>Open UPI App to Pay ₹{checkoutItem.price}</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      If your UPI app leaves the note empty after scanning, paste{' '}
+                      <code className="font-mono font-bold text-slate-700">{checkoutPurpose}</code> into the payment note.
+                    </p>
                   </div>
 
                   {!showUtrFallback ? (

@@ -18,7 +18,7 @@ import {
   refreshSuperSubCache,
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
-  buildSuperSubUpiQrUrl,
+  buildSuperSubUpiQrBuffer,
   generateUniquePaymentPurpose,
   purchaseSuperSubscription,
   appendSuperSubButtonToExtra,
@@ -601,7 +601,7 @@ async function showSuperSubCheckout(ctx: any) {
     purpose: paymentPurpose,
   });
 
-  const { qrCodeUrl } = buildSuperSubUpiQrUrl(paymentPurpose);
+  const { qrBuffer, qrCodeUrl } = await buildSuperSubUpiQrBuffer(paymentPurpose);
 
   const captionText =
     `🔥 *LIMITED TIME OFFER — SUPER SUBSCRIPTION* 🔥\n\n` +
@@ -611,8 +611,9 @@ async function showSuperSubCheckout(ctx: any) {
     `🔓 *All Locked Features Unlocked* (Private Chat API commands, Paid commands, MAX Mass Search tier & VIP Shop discounts)\n` +
     `⚡ *10× Daily Credits* on ALL commands (\`Normal Credits × 10\`) for 3 Months\n\n` +
     `💳 *Pay via FamPay / UPI ID:* \`${SUPER_SUB_UPI_ID}\`\n` +
-    `🔖 *Reference Note:* \`${paymentPurpose}\`\n` +
-    `Scan the QR code above to pay *₹${SUPER_SUB_PRICE}*.\n\n` +
+    `🔖 *Reference Note / Purpose:* \`${paymentPurpose}\`\n` +
+    `Scan the QR code above to pay *₹${SUPER_SUB_PRICE}*.\n` +
+    `_(If your UPI app leaves the note blank, paste \`${paymentPurpose}\` into the payment note before paying)_\n\n` +
     `👉 After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *12-digit UTR / FamPay Transaction ID*:`;
 
   const markup = {
@@ -623,7 +624,7 @@ async function showSuperSubCheckout(ctx: any) {
   };
 
   try {
-    await ctx.replyWithPhoto({ url: qrCodeUrl }, {
+    await ctx.replyWithPhoto({ source: qrBuffer, filename: `${paymentPurpose}.png` }, {
       caption: captionText,
       parse_mode: "Markdown",
       _skipSuperSubButton: true,
@@ -658,6 +659,7 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
         username: ctx.from?.username,
         firstName: ctx.from?.first_name,
         paymentId,
+        purpose: stateData.purpose,
         source: 'bot',
       });
 

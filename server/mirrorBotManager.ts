@@ -6,6 +6,8 @@ import { isMemberOfChannel, getBot } from "./bot.js";
 import {
   FAMPAY_UPI_ID,
   generateUniquePaymentPurpose,
+  buildFamPayUpiString,
+  buildFamPayQrBuffer,
   verifyFamPayPayment as verifyUnifiedFamPayPayment,
   refreshSuperSubCache,
   isActiveSuperSubscriber,
@@ -569,7 +571,12 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       purpose: paymentPurpose,
     });
 
-    const upiString = `upi://pay?pa=${FAMPAY_UPI_ID}&pn=ENCORE_XOSINT_Shop&am=${amount}&cu=INR&tn=${encodeURIComponent(paymentPurpose)}`;
+    const { upiString } = buildFamPayUpiString({
+      upiId: FAMPAY_UPI_ID,
+      payeeName: "Encore XOSINT",
+      amount,
+      purpose: paymentPurpose,
+    });
     const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
 
     let couponText = "";
@@ -581,8 +588,10 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       couponText +
       `💰 *Payable Amount:* ₹${amount} / month\n` +
       `💳 *FamPay UPI:* \`${FAMPAY_UPI_ID}\`\n` +
-      `🔖 *Reference Note:* \`${paymentPurpose}\`\n\n` +
-      `Scan the QR code above to pay. After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
+      `🔖 *Reference Note / Purpose:* \`${paymentPurpose}\`\n\n` +
+      `Scan the QR code above to pay.\n` +
+      `_(If your UPI app leaves the note blank, paste \`${paymentPurpose}\` into the payment note)_\n\n` +
+      `After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
 
     const markup = {
       inline_keyboard: [
@@ -592,7 +601,8 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
     };
 
     try {
-      await ctx.replyWithPhoto({ url: qrCodeUrl }, {
+      const qrBuffer = await buildFamPayQrBuffer(upiString);
+      await ctx.replyWithPhoto({ source: qrBuffer, filename: `${paymentPurpose}.png` }, {
         caption: captionText,
         parse_mode: "Markdown",
         reply_markup: markup
@@ -769,7 +779,12 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       purpose: paymentPurpose,
     });
 
-    const upiString = `upi://pay?pa=${FAMPAY_UPI_ID}&pn=ENCORE_XOSINT_Shop&am=${finalPrice}&cu=INR&tn=${encodeURIComponent(paymentPurpose)}`;
+    const { upiString } = buildFamPayUpiString({
+      upiId: FAMPAY_UPI_ID,
+      payeeName: "Encore XOSINT",
+      amount: finalPrice,
+      purpose: paymentPurpose,
+    });
     const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
 
     let discountInfo = "";
@@ -781,9 +796,11 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       `📥 *Quantity:* ${qty} Credits\n` +
       `💰 *Payable Amount:* ₹${finalPrice}\n` +
       `💳 *FamPay UPI:* \`${FAMPAY_UPI_ID}\`\n` +
-      `🔖 *Reference Note:* \`${paymentPurpose}\`\n\n` +
+      `🔖 *Reference Note / Purpose:* \`${paymentPurpose}\`\n\n` +
       discountInfo +
-      `Scan the QR code above to pay. After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
+      `Scan the QR code above to pay.\n` +
+      `_(If your UPI app leaves the note blank, paste \`${paymentPurpose}\` into the payment note)_\n\n` +
+      `After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
 
     const markup = {
       inline_keyboard: [
@@ -793,7 +810,8 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
     };
 
     try {
-      await ctx.replyWithPhoto({ url: qrCodeUrl }, {
+      const qrBuffer = await buildFamPayQrBuffer(upiString);
+      await ctx.replyWithPhoto({ source: qrBuffer, filename: `${paymentPurpose}.png` }, {
         caption: captionText,
         parse_mode: "Markdown",
         reply_markup: markup

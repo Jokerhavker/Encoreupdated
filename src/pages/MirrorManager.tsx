@@ -7,6 +7,7 @@ import {
   Wallet, Clock, Landmark, Coins, Flame
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { buildUpiPayUrl, useLocalQrDataUrl } from '../utils/upiQr';
 
 const PlanCountdown = ({ expiresAt }: { expiresAt?: string }) => {
   const [timeLeft, setTimeLeft] = useState('');
@@ -120,6 +121,16 @@ export function MirrorManager() {
   const [paySuccess, setPaySuccess] = useState('');
   const [planSlideIndex, setPlanSlideIndex] = useState(0);
   const [sliderDirection, setSliderDirection] = useState(0); // -1 for left, 1 for right
+
+  const mirrorCheckoutUpiUrl = checkoutPlan
+    ? buildUpiPayUrl({
+        upiId: 'send2ayush@fam',
+        payeeName: 'Encore XOSINT',
+        amount: Number(checkoutPlan.price || 0),
+        purpose: checkoutPurpose,
+      })
+    : '';
+  const mirrorCheckoutQrSrc = useLocalQrDataUrl(mirrorCheckoutUpiUrl);
 
   // Page inputs
   const [tempTokenInput, setTempTokenInput] = useState('');
@@ -2205,8 +2216,8 @@ export function MirrorManager() {
 
                 {/* UPI Checkout Screen Portal Modal */}
                 {checkoutPlan && (() => {
-                  const upiUrl = `upi://pay?pa=send2ayush@fam&pn=ENCORE_XOSINT_Clones&am=${checkoutPlan.price}&cu=INR&tn=${encodeURIComponent(checkoutPurpose)}`;
-                  const qrCodeSrc = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiUrl)}`;
+                  const upiUrl = mirrorCheckoutUpiUrl;
+                  const qrCodeSrc = mirrorCheckoutQrSrc;
 
                   return (
                     <div className="fixed inset-0 bg-indigo-950/45 backdrop-blur-xs flex items-center justify-center p-4 z-50 font-sans animate-fade-in">
@@ -2249,6 +2260,13 @@ export function MirrorManager() {
                             <code className="px-2 py-0.5 rounded bg-white border border-gray-200 font-mono font-bold text-gray-900">
                               {checkoutPurpose}
                             </code>
+                            <button
+                              type="button"
+                              onClick={() => navigator.clipboard.writeText(checkoutPurpose)}
+                              className="text-indigo-500 hover:text-indigo-800 text-[10px] underline cursor-pointer"
+                            >
+                              Copy
+                            </button>
                           </div>
                           <p className="text-[10px] text-gray-400 mt-1">Pay ₹{checkoutPlan.price} to send2ayush@fam via FamPay UPI</p>
                           <a
@@ -2257,6 +2275,9 @@ export function MirrorManager() {
                           >
                             Open in UPI App ↗
                           </a>
+                          <p className="text-[10px] text-gray-500 mt-1 text-center leading-snug">
+                            If your UPI app leaves the note empty after scanning, paste <code className="font-mono font-bold text-gray-800">{checkoutPurpose}</code> into the payment note.
+                          </p>
                         </div>
 
                         {payError && (

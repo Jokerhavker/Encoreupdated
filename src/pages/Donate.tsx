@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
+import { buildUpiPayUrl, useLocalQrDataUrl } from '../utils/upiQr';
 import {
   Heart,
   QrCode,
@@ -257,13 +258,14 @@ export default function Donate() {
 
   const payeeUpi =
     config.payeeUpi && config.payeeUpi !== 'ionfwarush@slc' ? config.payeeUpi : 'send2ayush@fam';
-  const parsedUpiAmount = Number(upiAmount) > 0 ? `&am=${Number(upiAmount)}` : '';
-  const upiUrl = `upi://pay?pa=${payeeUpi}&pn=EncoreX%20Donations${parsedUpiAmount}&cu=INR&tn=${encodeURIComponent(
-    upiPurpose
-  )}`;
-  const upiQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
-    upiUrl
-  )}`;
+  const parsedUpiAmount = Number(upiAmount) > 0 ? Number(upiAmount) : undefined;
+  const upiUrl = buildUpiPayUrl({
+    upiId: payeeUpi,
+    payeeName: 'Encore XOSINT',
+    amount: parsedUpiAmount,
+    purpose: upiPurpose,
+  });
+  const upiQrImageUrl = useLocalQrDataUrl(upiUrl);
   const cryptoQrImageUrl = config.cryptoWalletAddress
     ? `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
         config.cryptoWalletAddress
@@ -513,6 +515,10 @@ export default function Donate() {
                   <span>Open in UPI App</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
+                <p className="text-[11px] text-slate-500 text-center leading-snug">
+                  If your UPI app leaves the note empty after scanning, paste{' '}
+                  <code className="font-mono font-bold text-slate-700">{upiPurpose}</code> into the payment note.
+                </p>
               </div>
 
               <div>
