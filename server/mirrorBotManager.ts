@@ -4,6 +4,9 @@ import mongoose from "mongoose";
 import { MirrorBot, Command, BotUser, BotGroup, Setting, Statlog, PendingAction, connectDB, MirrorWallet, MirrorWithdrawalRequest, UsedTransaction, Coupon, getCachedAppUrl } from "./db.js";
 import { isMemberOfChannel, getBot } from "./bot.js";
 import {
+  FAMPAY_UPI_ID,
+  generateUniquePaymentPurpose,
+  verifyFamPayPayment as verifyUnifiedFamPayPayment,
   refreshSuperSubCache,
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
@@ -21,32 +24,16 @@ const botShopStates = new Map<string, {
   creditsCount?: number;
   couponCode?: string;
   originalAmount?: number;
+  purpose?: string;
 }>();
 
-// Verify Slice Payment using Gateway API
-async function verifyFampayPayment(paymentId: string, amount: number) {
-  const cleanPaymentId = String(paymentId).trim();
-  if (!cleanPaymentId) return null;
-
-  try {
-    const res = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
-    const data = res.data;
-    if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-      const txn = data.transaction;
-      const txnAmount = Number(txn.amount);
-      if (Math.abs(txnAmount - Number(amount)) < 1.0) {
-        return {
-          utr: String(txn.utr || txn.txnId || cleanPaymentId),
-          txn_id: String(txn.txnId || txn.utr || cleanPaymentId),
-          amount: txnAmount,
-          payer: txn.payer || ''
-        };
-      }
-    }
-  } catch (err: any) {
-    console.error("[Mirror Bot Slice verification error]", err?.message || err);
-  }
-  return null;
+// Verify FamPay Payment using Gateway API (?purpose= or ?utr= / ?id=)
+async function verifyFampayPayment(paymentId: string, amount: number, purpose?: string) {
+  return verifyUnifiedFamPayPayment({
+    expectedAmount: Number(amount),
+    purpose,
+    paymentId,
+  });
 }
 
 // Get running instance or null
@@ -530,7 +517,7 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
 
     const messageText = `🛍️ *Bot Shop* 🛍️\n\n` +
       `Welcome to our bot store! Upgrade your membership or purchase command credits for extended usage.\n\n` +
-      `💳 *Supported Payment Handle:* \`ionfwarush@slc\` (Slice UPI)\n\n` +
+      `💳 *Supported Payment Handle:* \`${FAMPAY_UPI_ID}\` (FamPay UPI)\n\n` +
       `Select an option below to proceed:`;
 
     const keyboard = {
@@ -572,16 +559,17 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
 
   // --- CLONED BOT IN-BOT BILLING & SHOP SYSTEM ---
   const generateSubCheckoutMessage = async (ctx: any, userId: string, matchedTier: any, amount: number, couponCode?: string) => {
+    const paymentPurpose = generateUniquePaymentPurpose("ENX");
     botShopStates.set(userId, {
       state: 'awaiting_utr',
       type: 'sub',
       productId: matchedTier.id,
       amount: amount,
-      couponCode: couponCode
+      couponCode: couponCode,
+      purpose: paymentPurpose,
     });
 
-    const cleanName = `${matchedTier.name} Subscription`.replace(/[^a-zA-Z0-9]/g, ' ');
-    const upiString = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Shop&am=${amount}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
+    const upiString = `upi://pay?pa=${FAMPAY_UPI_ID}&pn=ENCORE_XOSINT_Shop&am=${amount}&cu=INR&tn=${encodeURIComponent(paymentPurpose)}`;
     const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
 
     let couponText = "";
@@ -591,24 +579,28 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
 
     const captionText = `🎫 *Subscription Checkout: ${matchedTier.name}*\n\n` +
       couponText +
-      `💰 *Payable Amount:* ₹${amount} / month\n\n` +
-      `Please scan the QR code above to pay. After paying, send me the *UTR / Transaction ID* (Fampay/PhonePe/GPay) to instantly verify your purchase:\n\n` +
-      `Press cancel to terminate checkout:`;
+      `💰 *Payable Amount:* ₹${amount} / month\n` +
+      `💳 *FamPay UPI:* \`${FAMPAY_UPI_ID}\`\n` +
+      `🔖 *Reference Note:* \`${paymentPurpose}\`\n\n` +
+      `Scan the QR code above to pay. After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
+
+    const markup = {
+      inline_keyboard: [
+        [{ text: "✅ Verify Payment", callback_data: "shop_verify_purpose" }],
+        [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
+      ]
+    };
 
     try {
       await ctx.replyWithPhoto({ url: qrCodeUrl }, {
         caption: captionText,
         parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
+        reply_markup: markup
       });
     } catch (err: any) {
       await ctx.reply(captionText + `\n\n🖼️ [Payment QR Code](${qrCodeUrl})`, {
         parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
+        reply_markup: markup
       });
     }
   };
@@ -767,16 +759,17 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       }
     }
 
+    const paymentPurpose = generateUniquePaymentPurpose("ENX");
     botShopStates.set(userId, {
       state: 'awaiting_utr',
       type: 'credits',
       productId: cmd.command,
       amount: finalPrice,
-      creditsCount: qty
+      creditsCount: qty,
+      purpose: paymentPurpose,
     });
 
-    const cleanName = `${qty} credits for ${cmd.command}`.replace(/[^a-zA-Z0-9]/g, ' ');
-    const upiString = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Shop&am=${finalPrice}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
+    const upiString = `upi://pay?pa=${FAMPAY_UPI_ID}&pn=ENCORE_XOSINT_Shop&am=${finalPrice}&cu=INR&tn=${encodeURIComponent(paymentPurpose)}`;
     const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
 
     let discountInfo = "";
@@ -786,43 +779,56 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
 
     const captionText = `⚡ *Checkout: Credits for ${cmd.command}*\n\n` +
       `📥 *Quantity:* ${qty} Credits\n` +
-      `💰 *Payable Amount:* ₹${finalPrice}\n\n` +
+      `💰 *Payable Amount:* ₹${finalPrice}\n` +
+      `💳 *FamPay UPI:* \`${FAMPAY_UPI_ID}\`\n` +
+      `🔖 *Reference Note:* \`${paymentPurpose}\`\n\n` +
       discountInfo +
-      `Please scan the QR code above to pay. After paying, send me the *UTR / Transaction ID* here to verify.`;
+      `Scan the QR code above to pay. After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *UTR / FamPay Transaction ID*:`;
+
+    const markup = {
+      inline_keyboard: [
+        [{ text: "✅ Verify Payment", callback_data: "shop_verify_purpose" }],
+        [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
+      ]
+    };
 
     try {
       await ctx.replyWithPhoto({ url: qrCodeUrl }, {
         caption: captionText,
         parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
+        reply_markup: markup
       });
     } catch (err: any) {
       await ctx.reply(captionText + `\n\n🖼️ [Payment QR Code](${qrCodeUrl})`, {
         parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
+        reply_markup: markup
       });
     }
   };
 
-  const handleUtrVerificationInput = async (ctx: any, userId: string, text: string) => {
+  const processMirrorShopVerification = async (ctx: any, userId: string, opts: { paymentId?: string; purpose?: string }) => {
     const stateData = botShopStates.get(userId);
     if (!stateData || stateData.state !== 'awaiting_utr') return;
 
-    const paymentId = text.trim();
+    const cleanPaymentId = String(opts.paymentId || '').trim();
+    const cleanPurpose = String(opts.purpose || '').trim();
     const amount = stateData.amount;
     const productId = stateData.productId;
 
-    const waitMsg = await ctx.reply("🔍 *Verifying payment transaction...* Please wait up to 10 seconds...", { parse_mode: "Markdown" });
+    const waitMsg = await ctx.reply(
+      cleanPaymentId
+        ? "🔍 *Verifying FamPay payment transaction...* Please wait up to 15 seconds..."
+        : `🔍 *Auto-verifying payment for* \`${cleanPurpose}\`... Please wait...`,
+      { parse_mode: "Markdown" }
+    );
 
     try {
-      const spentTxn = await UsedTransaction.findOne({ transactionId: paymentId });
+      const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
+      const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
       if (spentTxn) {
         await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-        await ctx.reply("⚠️ *Already Used*\n\nThis transaction/UTR ID has already been verified and used in our shop before.", {
+        await ctx.reply("⚠️ *Already Used*\n\nThis transaction / reference ID has already been verified and used in our shop before.", {
+          parse_mode: "Markdown",
           reply_markup: {
             inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
           }
@@ -830,51 +836,66 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
         return;
       }
 
-      let foundTxn = await verifyFampayPayment(paymentId, amount);
+      const foundTxn = await verifyFampayPayment(cleanPaymentId, amount, cleanPurpose);
 
       if (!foundTxn) {
-        try {
-          const isSubscription = stateData.type === 'sub';
-          const userDoc = await BotUser.findOne({ telegramId: userId });
-          if (userDoc) {
-            userDoc.purchaseHistory.push({
-              productId,
-              productName: isSubscription ? `${productId} Subscription` : `Credits for ${productId}`,
-              price: Number(amount),
-              transactionId: paymentId,
-              utr: paymentId,
-              date: new Date(),
-              status: 'Failed'
-            });
-            await userDoc.save();
-          }
-        } catch (logErr) {}
+        if (cleanPaymentId) {
+          try {
+            const isSubscription = stateData.type === 'sub';
+            const userDoc = await BotUser.findOne({ telegramId: userId });
+            if (userDoc) {
+              userDoc.purchaseHistory.push({
+                productId,
+                productName: isSubscription ? `${productId} Subscription` : `Credits for ${productId}`,
+                price: Number(amount),
+                transactionId: cleanPaymentId,
+                utr: cleanPaymentId,
+                date: new Date(),
+                status: 'Failed'
+              });
+              await userDoc.save();
+            }
+          } catch (logErr) {}
 
-        await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-        await ctx.reply(`⚠️ *Transaction Not Found*\n\nPayment transaction was not found on Fampay or the amount does not match *₹${amount}*.\n\nPlease check again and send correct ID or click cancel:`, {
-          reply_markup: {
-            inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-          }
-        });
+          await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+          await ctx.reply(`⚠️ *Transaction Not Found*\n\nPayment was not found on FamPay or the amount does not match *₹${amount}*.\n\nEnsure you paid \`${FAMPAY_UPI_ID}\` and send a valid UTR / FamPay Transaction ID or click cancel:`, {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
+            }
+          });
+        } else {
+          await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+          await ctx.reply(
+            `⚠️ *No Payment Found Yet for* \`${cleanPurpose}\`\n\nIf you just paid, wait 3–5 seconds and tap *Retry Auto-Verify*.\n\nOtherwise, **reply here with your 12-digit UTR or FamPay Transaction ID** to verify manually:`,
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "🔄 Retry Auto-Verify", callback_data: "shop_verify_purpose" }],
+                  [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
+                ]
+              }
+            }
+          );
+        }
         return;
       }
 
-      const finalUtr = foundTxn.utr || paymentId;
-      const finalTxnId = foundTxn.txn_id || paymentId;
+      const fallbackRef = cleanPaymentId || cleanPurpose;
+      const finalUtr = foundTxn.utr || fallbackRef;
+      const finalTxnId = foundTxn.txn_id || fallbackRef;
+      const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
 
-      const doubleSpentCheckUtr = await UsedTransaction.findOne({ transactionId: finalUtr });
-      const doubleSpentCheckTxn = await UsedTransaction.findOne({ transactionId: finalTxnId });
-      if (doubleSpentCheckUtr || doubleSpentCheckTxn) {
+      const doubleSpentCheck = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
+      if (doubleSpentCheck) {
         await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
         await ctx.reply("⚠️ *Already Spent*\n\nThis payment transaction was already applied for another purchase. Checkout canceled.");
         return;
       }
 
-      if (finalUtr) {
-        await UsedTransaction.create({ transactionId: finalUtr, telegramId: userId, amount: Number(amount), type: productId });
-      }
-      if (finalTxnId && finalTxnId !== finalUtr) {
-        await UsedTransaction.create({ transactionId: finalTxnId, telegramId: userId, amount: Number(amount), type: productId });
+      for (const txKey of resolvedIds) {
+        await UsedTransaction.create({ transactionId: txKey, telegramId: userId, amount: Number(amount), type: productId });
       }
 
       const userDoc = await BotUser.findOne({ telegramId: userId });
@@ -962,6 +983,10 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
       await ctx.reply("❌ Error finalizing transaction. Please message support.");
     }
+  };
+
+  const handleUtrVerificationInput = async (ctx: any, userId: string, text: string) => {
+    await processMirrorShopVerification(ctx, userId, { paymentId: text.trim() });
   };
 
   // Register interactive in-bot shop Telegraf Action callbacks
@@ -1238,6 +1263,21 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       console.error(err);
       if (ctx.callbackQuery) await ctx.answerCbQuery("Checkout error").catch(() => ({}));
     }
+  });
+
+  bot.action("shop_verify_purpose", async (ctx) => {
+    const userId = String(ctx.from?.id || "");
+    const stateData = botShopStates.get(userId);
+    if (!stateData || stateData.state !== 'awaiting_utr' || !stateData.purpose) {
+      if (ctx.callbackQuery) {
+        await ctx.answerCbQuery("Checkout session expired. Please start checkout again.", { show_alert: true }).catch(() => ({}));
+      }
+      return;
+    }
+    if (ctx.callbackQuery) {
+      await ctx.answerCbQuery("Checking FamPay payment...").catch(() => ({}));
+    }
+    await processMirrorShopVerification(ctx, userId, { purpose: stateData.purpose });
   });
 
   bot.action("shop_cancel_payment", async (ctx) => {

@@ -111,6 +111,9 @@ export function MirrorManager() {
   // Shop / Purchasing States
   const [showPointsHelpModal, setShowPointsHelpModal] = useState(false);
   const [checkoutPlan, setCheckoutPlan] = useState<any | null>(null);
+  const [checkoutPurpose, setCheckoutPurpose] = useState<string>(() => `ENX${Math.floor(10000 + Math.random() * 90000)}`);
+  const [showUtrFallback, setShowUtrFallback] = useState(false);
+  const [copiedCheckoutUpi, setCopiedCheckoutUpi] = useState(false);
   const [utrInput, setUtrInput] = useState('');
   const [paymentProcessing, setPaymentProcessing] = useState(false);
   const [payError, setPayError] = useState('');
@@ -367,10 +370,10 @@ export function MirrorManager() {
   };
 
   // Handle purchasing and verifying subscription tier upgrade
-  const handleVerifySubPayment = async (planId: string, itemPrice: number) => {
+  const handleVerifySubPayment = async (planId: string, itemPrice: number, useManualUtr = false) => {
     if (!token || !ownerTelegramId || !planId) return;
-    if (!utrInput.trim()) {
-      setPayError('Please enter your transaction reference key / UTR / Fampay transaction ID first.');
+    if (useManualUtr && !utrInput.trim()) {
+      setPayError('Please enter your 12-digit UTR or FamPay Transaction ID first.');
       return;
     }
     setPaymentProcessing(true);
@@ -382,16 +385,22 @@ export function MirrorManager() {
         ownerTelegramId,
         plan: planId,
         amount: itemPrice,
-        paymentId: utrInput.trim()
+        purpose: checkoutPurpose,
+        ...(useManualUtr ? { paymentId: utrInput.trim() } : {}),
       });
       if (res.data?.success) {
-        setPaySuccess(`Congratulations! Your payment has been checked out successfully. Your bot has been upgraded to ${planId.toUpperCase()}!`);
+        setPaySuccess(`Congratulations! Your payment has been verified. Your bot has been upgraded to ${planId.toUpperCase()}!`);
         setUtrInput('');
+        setShowUtrFallback(false);
         setCheckoutPlan(null);
         await loadBotProfile(token); // refresh details
       }
     } catch (err: any) {
-      setPayError(err.response?.data?.error || 'Verification failed. Double check your UTR or paid money.');
+      setShowUtrFallback(true);
+      setPayError(
+        err.response?.data?.error ||
+          'No payment found yet for this reference note. Retry auto-verify after 2 seconds or enter your UTR / FamPay Transaction ID below.'
+      );
     } finally {
       setPaymentProcessing(false);
     }
@@ -2139,6 +2148,9 @@ export function MirrorManager() {
                                     <button
                                       onClick={() => {
                                         setCheckoutPlan(p);
+                                        setCheckoutPurpose(`ENX${Math.floor(10000 + Math.random() * 90000)}`);
+                                        setShowUtrFallback(false);
+                                        setCopiedCheckoutUpi(false);
                                         setPayError('');
                                         setPaySuccess('');
                                         setUtrInput('');
@@ -2193,7 +2205,7 @@ export function MirrorManager() {
 
                 {/* UPI Checkout Screen Portal Modal */}
                 {checkoutPlan && (() => {
-                  const upiUrl = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Clones&am=${checkoutPlan.price}&cu=INR&tn=${encodeURIComponent(`Upgrade to ${checkoutPlan.name}`)}`;
+                  const upiUrl = `upi://pay?pa=send2ayush@fam&pn=ENCORE_XOSINT_Clones&am=${checkoutPlan.price}&cu=INR&tn=${encodeURIComponent(checkoutPurpose)}`;
                   const qrCodeSrc = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiUrl)}`;
 
                   return (
@@ -2215,61 +2227,121 @@ export function MirrorManager() {
                         <div className="flex flex-col items-center justify-center p-3 bg-slate-50 rounded-xl border border-slate-100">
                           <img 
                             src={qrCodeSrc} 
-                            alt="UPI QR" 
+                            alt="FamPay UPI QR" 
                             className="w-40 h-40 rounded-lg shadow-sm border bg-white p-1"
                           />
                           <div className="mt-2.5 flex items-center gap-1.5 bg-indigo-50 border border-indigo-100 px-3 py-1 rounded-lg text-xs font-mono font-bold text-indigo-700">
-                            <span>ionfwarush@slc</span>
+                            <span>send2ayush@fam</span>
                             <button 
+                              type="button"
                               onClick={() => {
-                                navigator.clipboard.writeText('ionfwarush@slc');
-                                alert('UPI address copied: ionfwarush@slc');
+                                navigator.clipboard.writeText('send2ayush@fam');
+                                setCopiedCheckoutUpi(true);
+                                setTimeout(() => setCopiedCheckoutUpi(false), 1800);
                               }}
                               className="text-indigo-500 hover:text-indigo-800 text-[10px] underline ml-1 cursor-pointer"
                             >
-                              Copy
+                              {copiedCheckoutUpi ? 'Copied' : 'Copy'}
                             </button>
                           </div>
-                          <p className="text-[10px] text-gray-400 mt-1">Pay ₹{checkoutPlan.price} to ionfwarush@slc via UPI</p>
+                          <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-gray-600">
+                            <span>Ref Note:</span>
+                            <code className="px-2 py-0.5 rounded bg-white border border-gray-200 font-mono font-bold text-gray-900">
+                              {checkoutPurpose}
+                            </code>
+                          </div>
+                          <p className="text-[10px] text-gray-400 mt-1">Pay ₹{checkoutPlan.price} to send2ayush@fam via FamPay UPI</p>
+                          <a
+                            href={upiUrl}
+                            className="mt-1.5 text-[11px] font-bold text-indigo-600 hover:underline"
+                          >
+                            Open in UPI App ↗
+                          </a>
                         </div>
 
-                        <div className="space-y-1.5">
-                          <label className="block text-[11px] font-bold text-gray-700">
-                            Enter 12-Digit Payment UTR / Ref ID:
-                          </label>
-                          <input 
-                            type="text"
-                            value={utrInput}
-                            onChange={(e) => setUtrInput(e.target.value)}
-                            placeholder="e.g. 627546785553"
-                            className="w-full bg-white border rounded-xl px-3 py-2 text-xs font-mono font-bold text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                          />
-                          {payError && (
-                            <p className="text-[11px] font-bold text-rose-600">
-                              ⚠️ {payError}
-                            </p>
-                          )}
-                          {paySuccess && (
-                            <p className="text-[11px] font-bold text-emerald-600">
-                              {paySuccess}
-                            </p>
-                          )}
-                        </div>
+                        {payError && (
+                          <p className="text-[11px] font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
+                            ⚠️ {payError}
+                          </p>
+                        )}
+                        {paySuccess && (
+                          <p className="text-[11px] font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+                            {paySuccess}
+                          </p>
+                        )}
 
-                        <div className="flex gap-2 justify-end pt-2 border-t font-sans">
-                          <button
-                            onClick={() => setCheckoutPlan(null)}
-                            className="px-4 py-2 border rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-50 cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            onClick={() => handleVerifySubPayment(checkoutPlan.id, checkoutPlan.price)}
-                            disabled={paymentProcessing || !utrInput.trim()}
-                            className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-200 text-white font-bold py-2 px-4 rounded-xl text-xs cursor-pointer transition"
-                          >
-                            {paymentProcessing ? 'Verifying via Slice...' : 'Verify Payment'}
-                          </button>
+                        {showUtrFallback && (
+                          <div className="space-y-1.5">
+                            <label className="block text-[11px] font-bold text-gray-700">
+                              UTR or FamPay Transaction ID (Fallback):
+                            </label>
+                            <input 
+                              type="text"
+                              value={utrInput}
+                              onChange={(e) => setUtrInput(e.target.value)}
+                              placeholder="e.g. 627546785553 or FMPIB..."
+                              className="w-full bg-white border rounded-xl px-3 py-2 text-xs font-mono font-bold text-gray-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                        )}
+
+                        <div className="space-y-2 pt-2 border-t font-sans">
+                          {!showUtrFallback ? (
+                            <>
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setCheckoutPlan(null)}
+                                  className="px-4 py-2 border rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-50 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifySubPayment(checkoutPlan.id, checkoutPlan.price, false)}
+                                  disabled={paymentProcessing}
+                                  className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-200 text-white font-bold py-2 px-4 rounded-xl text-xs cursor-pointer transition"
+                                >
+                                  {paymentProcessing ? 'Verifying via FamPay...' : 'Verify Payment'}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setShowUtrFallback(true)}
+                                className="w-full text-[11px] font-medium text-gray-500 hover:text-gray-800 underline cursor-pointer text-center"
+                              >
+                                Already paid? Enter UTR or FamPay Transaction ID manually
+                              </button>
+                            </>
+                          ) : (
+                            <div className="flex flex-col gap-2">
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifySubPayment(checkoutPlan.id, checkoutPlan.price, false)}
+                                  disabled={paymentProcessing}
+                                  className="px-3 py-2 border rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                                >
+                                  Retry Auto-Verify
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifySubPayment(checkoutPlan.id, checkoutPlan.price, true)}
+                                  disabled={paymentProcessing || !utrInput.trim()}
+                                  className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-200 text-white font-bold py-2 px-4 rounded-xl text-xs cursor-pointer transition"
+                                >
+                                  {paymentProcessing ? 'Verifying via FamPay...' : 'Verify with UTR / Txn ID'}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setCheckoutPlan(null)}
+                                className="w-full py-1.5 text-[11px] font-bold text-gray-500 hover:text-gray-700 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>

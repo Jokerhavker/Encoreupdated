@@ -19,6 +19,7 @@ import {
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
   buildSuperSubUpiQrUrl,
+  generateUniquePaymentPurpose,
   purchaseSuperSubscription,
   appendSuperSubButtonToExtra,
 } from "./superSubService.js";
@@ -38,6 +39,7 @@ const botShopStates = new Map<string, {
   type: 'super_sub';
   productId: string;
   amount: number;
+  purpose?: string;
 }>();
 
 // Super Admin Telegram IDs
@@ -590,14 +592,16 @@ async function showSuperSubCheckout(ctx: any) {
     return;
   }
 
+  const paymentPurpose = generateUniquePaymentPurpose("ENX");
   botShopStates.set(userId, {
     state: 'awaiting_utr',
     type: 'super_sub',
     productId: SUPER_SUB_PRODUCT_ID,
     amount: SUPER_SUB_PRICE,
+    purpose: paymentPurpose,
   });
 
-  const { qrCodeUrl } = buildSuperSubUpiQrUrl();
+  const { qrCodeUrl } = buildSuperSubUpiQrUrl(paymentPurpose);
 
   const captionText =
     `🔥 *LIMITED TIME OFFER — SUPER SUBSCRIPTION* 🔥\n\n` +
@@ -607,11 +611,13 @@ async function showSuperSubCheckout(ctx: any) {
     `🔓 *All Locked Features Unlocked* (Private Chat API commands, Paid commands, MAX Mass Search tier & VIP Shop discounts)\n` +
     `⚡ *10× Daily Credits* on ALL commands (\`Normal Credits × 10\`) for 3 Months\n\n` +
     `💳 *Pay via FamPay / UPI ID:* \`${SUPER_SUB_UPI_ID}\`\n` +
-    `Scan the QR code above and pay *₹${SUPER_SUB_PRICE}*.\n\n` +
-    `📩 *After paying, reply here with your 12-digit UTR OR FamPay Transaction ID to activate instantly:*`;
+    `🔖 *Reference Note:* \`${paymentPurpose}\`\n` +
+    `Scan the QR code above to pay *₹${SUPER_SUB_PRICE}*.\n\n` +
+    `👉 After paying, tap *✅ Verify Payment* below to auto-verify, OR reply with your *12-digit UTR / FamPay Transaction ID*:`;
 
   const markup = {
     inline_keyboard: [
+      [{ text: "✅ Verify Payment", callback_data: "verify_super_sub_purpose" }],
       [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
     ]
   };
@@ -1806,6 +1812,106 @@ export async function initializeBot() {
     } catch (err) {
       console.error("checkout_super_sub action error:", err);
       if (ctx.callbackQuery) await ctx.answerCbQuery("Error opening Super Subscription checkout").catch(() => ({}));
+    }
+  });
+
+  bot.action("verify_super_sub_purpose", async (ctx) => {
+    const userId = String(ctx.from?.id || "");
+    const stateData = botShopStates.get(userId);
+    if (!stateData || stateData.type !== "super_sub" || !stateData.purpose) {
+      if (ctx.callbackQuery) {
+        await ctx.answerCbQuery("Checkout session expired. Please open Super Subscription again.", { show_alert: true }).catch(() => {});
+      }
+      return;
+    }
+
+    if (ctx.callbackQuery) {
+      await ctx.answerCbQuery("Checking FamPay payment...").catch(() => {});
+    }
+
+    const waitMsg = await ctx.reply(`🔍 *Auto-verifying payment for* \`${stateData.purpose}\`... Please wait...`, {
+      parse_mode: "Markdown",
+      _skipSuperSubButton: true,
+    } as any);
+
+    try {
+      const result = await purchaseSuperSubscription({
+        telegramId: userId,
+        username: ctx.from?.username,
+        firstName: ctx.from?.first_name,
+        purpose: stateData.purpose,
+        source: "bot",
+      });
+
+      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+
+      if (!result.ok) {
+        if (result.code === "SOLD_OUT" || result.code === "ALREADY_OWNED") {
+          botShopStates.delete(userId);
+          await ctx.reply(`⚠️ *Super Subscription Notice*\n\n${result.error}`, {
+            parse_mode: "Markdown",
+            _skipSuperSubButton: true,
+            reply_markup: { inline_keyboard: [[{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]] },
+          } as any);
+          return;
+        }
+
+        await ctx.reply(
+          `⚠️ *No Payment Found Yet for* \`${stateData.purpose}\`\n\nIf you just paid, wait 3–5 seconds and tap *Verify Payment* again.\n\nOtherwise, **reply here with your 12-digit UTR OR FamPay Transaction ID** to verify manually:`,
+          {
+            parse_mode: "Markdown",
+            _skipSuperSubButton: true,
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Retry Auto-Verify", callback_data: "verify_super_sub_purpose" }],
+                [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }],
+              ],
+            },
+          } as any
+        );
+        return;
+      }
+
+      botShopStates.delete(userId);
+      const expiryStr = result.expiresAt
+        ? new Date(result.expiresAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+        : "3 Months";
+
+      await ctx.reply(
+        `🎉 *SUPER SUBSCRIPTION ACTIVATED!* 🎉\n\n` +
+        `🏆 *Claimed Slot:* #${result.slotNumber} / ${SUPER_SUB_MAX_SLOTS}\n` +
+        `💰 *Paid Amount:* ₹${SUPER_SUB_PRICE}\n` +
+        `🆔 *Txn ID:* \`${result.txnId}\`\n` +
+        `💳 *UTR:* \`${result.utr}\`\n` +
+        `⏳ *Valid Until:* *${expiryStr}* (3 Months)\n\n` +
+        `✨ *Unlocked For You:*\n` +
+        `🔓 All locked features unlocked across the bot & webapps\n` +
+        `⚡ *10× Daily Credits* active on every single command!`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "👤 View Updated Profile", callback_data: "view_profile" }],
+              [{ text: "🔙 Go to Start Menu", callback_data: "view_start" }],
+            ],
+          },
+        }
+      );
+    } catch (err: any) {
+      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+      await ctx.reply(
+        `❌ *Verification Error*\n\n${err?.message || "Could not auto-verify."}\n\nPlease retry or reply directly with your **UTR / FamPay Transaction ID**:`,
+        {
+          parse_mode: "Markdown",
+          _skipSuperSubButton: true,
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔄 Retry Auto-Verify", callback_data: "verify_super_sub_purpose" }],
+              [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }],
+            ],
+          },
+        } as any
+      );
     }
   });
 

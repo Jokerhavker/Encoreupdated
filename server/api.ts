@@ -8,6 +8,7 @@ import rateLimit from 'express-rate-limit';
 import { connectDB, Command, BotUser, BotGroup, Setting, Statlog, UsedTransaction, BroadcastHistory, Coupon, MirrorBot, MirrorWallet, MirrorWithdrawalRequest, Donation, SuperSubscriptionPurchase, setCachedAppUrl, getCachedAppUrl } from './db.js';
 import { getBot, setupWebhook } from './bot.js';
 import {
+  FAMPAY_UPI_ID,
   SUPER_SUB_MAX_SLOTS,
   SUPER_SUB_PRICE,
   SUPER_SUB_DURATION_DAYS,
@@ -16,7 +17,7 @@ import {
   getSuperSubStatus,
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
-  verifyLegacyFamPayPayment,
+  verifyFamPayPayment,
   purchaseSuperSubscription,
   purchaseSuperSubscriptionWithBalance,
 } from './superSubService.js';
@@ -561,54 +562,51 @@ apiRouter.post('/api/mirror-bots/update-overrides', async (req, res) => {
 // Verify mirror bot plan purchase
 apiRouter.post('/api/mirror-bots/verify-payment', async (req, res) => {
   try {
-    const { token, ownerTelegramId, plan, amount, paymentId } = req.body;
-    if (!token || !ownerTelegramId || !plan || !amount || !paymentId) {
+    const { token, ownerTelegramId, plan, amount, paymentId, purpose } = req.body;
+    if (!token || !ownerTelegramId || !plan || !amount || (!paymentId && !purpose)) {
       return res.status(400).json({ error: 'Missing required validation parameters.' });
     }
 
-    const cleanPaymentId = String(paymentId).trim();
+    const cleanPaymentId = String(paymentId || '').trim();
+    const cleanPurpose = String(purpose || '').trim();
+    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
 
-    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
+    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction/UTR ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
     }
 
-    let foundTxn: any = null;
-    try {
-      const res = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
-      const data = res.data;
-      if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-        const txn = data.transaction;
-        const txnAmount = Number(txn.amount);
-        if (Math.abs(txnAmount - Number(amount)) < 1.0) {
-          foundTxn = {
-            utr: String(txn.utr || txn.txnId || cleanPaymentId),
-            txn_id: String(txn.txnId || txn.utr || cleanPaymentId),
-            amount: txnAmount,
-            payer: txn.payer || ''
-          };
-        }
-      }
-    } catch (apiErr: any) {
-      console.error("[Slice Gateway Verification Request Error]", apiErr.message);
-      return res.status(502).json({ error: 'Slice payment gateway network error. Please try again in a few seconds.' });
-    }
+    const foundTxn = await verifyFamPayPayment({
+      expectedAmount: Number(amount),
+      purpose: cleanPurpose,
+      paymentId: cleanPaymentId,
+    });
 
     if (!foundTxn) {
+      if (!cleanPaymentId && cleanPurpose) {
+        return res.status(404).json({
+          code: 'PURPOSE_NOT_FOUND',
+          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`,
+        });
+      }
       return res.status(404).json({ 
-        error: 'Payment transaction not found on Slice Gateway or amount mismatch. Ensure you paid the exact amount to ionfwarush@slc and entered correct UTR.' 
+        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid ₹${amount} to ${FAMPAY_UPI_ID} and entered a valid UTR or FamPay Transaction ID.` 
       });
     }
 
-    const finalUtr = foundTxn.utr || cleanPaymentId;
-    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const fallbackRef = cleanPaymentId || cleanPurpose;
+    const finalUtr = foundTxn.utr || fallbackRef;
+    const finalTxnId = foundTxn.txn_id || fallbackRef;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
 
-    const doubleSpentCheckUtr = await UsedTransaction.findOne({ transactionId: finalUtr });
-    if (doubleSpentCheckUtr) {
+    const doubleSpentCheck = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
+    if (doubleSpentCheck) {
       return res.status(400).json({ error: 'This transaction has already been verified for another purchase.' });
     }
 
-    await UsedTransaction.create({ transactionId: finalUtr, telegramId: ownerTelegramId, amount: Number(amount), type: `mirror_subscription_${plan}` });
+    for (const txKey of resolvedIds) {
+      await UsedTransaction.create({ transactionId: txKey, telegramId: ownerTelegramId, amount: Number(amount), type: `mirror_subscription_${plan}` });
+    }
 
     const botDoc = await MirrorBot.findOne({ token });
     if (!botDoc) return res.status(404).json({ error: 'Configured cloned bot reference missing.' });
@@ -2001,15 +1999,16 @@ apiRouter.get('/api/donations/config', async (req, res) => {
   try {
     const configSetting = await Setting.findOne({ key: 'donationSystemConfig' });
     const defaultConfig = {
-      payeeUpi: process.env.PAYEE_UPI || 'ionfwarush@slc',
+      payeeUpi: process.env.PAYEE_UPI || FAMPAY_UPI_ID,
       cryptoCurrencyName: 'USDT (TRC-20)',
       cryptoWalletAddress: process.env.CRYPTO_WALLET || '',
       showCrypto: false
     };
     
     const value = configSetting?.value || {};
+    const storedUpi = value.payeeUpi && value.payeeUpi !== 'ionfwarush@slc' ? value.payeeUpi : defaultConfig.payeeUpi;
     const config = {
-      payeeUpi: process.env.PAYEE_UPI || value.payeeUpi || defaultConfig.payeeUpi,
+      payeeUpi: process.env.PAYEE_UPI || storedUpi,
       cryptoCurrencyName: value.cryptoCurrencyName || defaultConfig.cryptoCurrencyName,
       cryptoWalletAddress: process.env.CRYPTO_WALLET || value.cryptoWalletAddress || defaultConfig.cryptoWalletAddress,
       showCrypto: value.showCrypto !== undefined ? value.showCrypto : defaultConfig.showCrypto
@@ -2025,7 +2024,7 @@ apiRouter.post('/api/donations/config', requireAdminAuth, async (req, res) => {
   try {
     const { payeeUpi, cryptoCurrencyName, cryptoWalletAddress, showCrypto } = req.body;
     const config = {
-      payeeUpi: payeeUpi || process.env.PAYEE_UPI || 'ionfwarush@slc',
+      payeeUpi: payeeUpi || process.env.PAYEE_UPI || FAMPAY_UPI_ID,
       cryptoCurrencyName: cryptoCurrencyName || 'USDT (TRC-20)',
       cryptoWalletAddress: cryptoWalletAddress || process.env.CRYPTO_WALLET || '',
       showCrypto: !!showCrypto
@@ -2164,63 +2163,76 @@ apiRouter.post('/api/donations/send-message', requireAdminAuth, async (req, res)
 
 apiRouter.post('/api/donations/verify-upi', async (req, res) => {
   try {
-    const { name, amount, utr } = req.body;
-    if (!utr) return res.status(400).json({ error: 'Transaction/UTR ID is required' });
+    const { name, amount, utr, purpose } = req.body;
+    const cleanUtr = String(utr || '').trim();
+    const cleanPurpose = String(purpose || '').trim();
+
+    if (!cleanUtr && !cleanPurpose) {
+      return res.status(400).json({ error: 'Payment Reference ID or UTR / FamPay Transaction ID is required' });
+    }
     if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {
       return res.status(400).json({ error: 'Please specify a valid numeric amount' });
     }
 
-    const cleanUtr = String(utr).trim();
-    
+    const lookupIds = [cleanUtr, cleanPurpose].filter(Boolean);
+
     // Check double spend in UsedTransaction
-    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanUtr });
+    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction/UTR ID has already been used.' });
+      return res.status(400).json({ error: 'This transaction / reference ID has already been used.' });
     }
 
     // Check double spend in Donation
-    const spentDonation = await Donation.findOne({ utr: cleanUtr });
-    if (spentDonation) {
-      return res.status(400).json({ error: 'This donation transaction/UTR ID has already been added.' });
+    if (cleanUtr) {
+      const spentDonation = await Donation.findOne({ utr: cleanUtr });
+      if (spentDonation) {
+        return res.status(400).json({ error: 'This donation transaction/UTR ID has already been added.' });
+      }
     }
 
-    // Call Slice Gateway API
-    let foundTxn: any = null;
-    try {
-      const res = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanUtr)}`, { timeout: 15000 });
-      const data = res.data;
-      if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-        const txn = data.transaction;
-        const txnAmount = Number(txn.amount);
-        if (Math.abs(txnAmount - Number(amount)) < 1.0) {
-          foundTxn = {
-            utr: String(txn.utr || txn.txnId || cleanUtr),
-            txn_id: String(txn.txnId || txn.utr || cleanUtr),
-            amount: txnAmount,
-            payer: txn.payer || ''
-          };
-        }
-      }
-    } catch (apiErr: any) {
-      console.error("[Donation Slice verif error]", apiErr.message);
-      return res.status(502).json({ error: 'Slice payment gateway network error. Please try again in a moment.' });
-    }
+    // Verify with FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    const foundTxn = await verifyFamPayPayment({
+      expectedAmount: Number(amount),
+      purpose: cleanPurpose,
+      paymentId: cleanUtr,
+    });
 
     if (!foundTxn) {
-      return res.status(400).json({ 
-        error: `Transaction not found on Slice Gateway or amount does not match ₹${amount}. Ensure payment was made to ionfwarush@slc.` 
+      if (!cleanUtr && cleanPurpose) {
+        return res.status(404).json({
+          code: 'PURPOSE_NOT_FOUND',
+          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your UTR / FamPay Transaction ID below.`
+        });
+      }
+      return res.status(404).json({ 
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${amount}. Ensure payment was made to ${FAMPAY_UPI_ID}.` 
       });
+    }
+
+    const fallbackRef = cleanUtr || cleanPurpose;
+    const finalUtr = foundTxn.utr || fallbackRef;
+    const finalTxnId = foundTxn.txn_id || fallbackRef;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+
+    const [dupUsed, dupDonation] = await Promise.all([
+      UsedTransaction.findOne({ transactionId: { $in: resolvedIds } }),
+      Donation.findOne({ utr: finalUtr }),
+    ]);
+    if (dupUsed || dupDonation) {
+      return res.status(400).json({ error: 'This transaction has already been used for a donation or order.' });
     }
 
     const realAmount = Number(amount);
 
-    // Register transaction ID as spent
-    await UsedTransaction.create({
-      transactionId: cleanUtr,
-      telegramId: 'donation_webapp',
-      amount: realAmount,
-      type: 'donation'
-    });
+    // Register transaction IDs as spent
+    for (const txKey of resolvedIds) {
+      await UsedTransaction.create({
+        transactionId: txKey,
+        telegramId: 'donation_webapp',
+        amount: realAmount,
+        type: 'donation'
+      });
+    }
 
     const reqProtocol = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     const reqHost = req.headers.host;
@@ -2230,7 +2242,7 @@ apiRouter.post('/api/donations/verify-upi', async (req, res) => {
       name: name?.trim() || 'Anonymous',
       amount: realAmount,
       method: 'upi',
-      utr: cleanUtr,
+      utr: finalUtr,
       status: 'Approved'
     });
 
@@ -2953,12 +2965,13 @@ apiRouter.post('/api/shop/validate-coupon', requireUserAuth, async (req, res) =>
 
 apiRouter.post('/api/shop/verify-payment', async (req, res) => {
   try {
-    const { telegramId, productId, amount, paymentId, creditsCount, couponCode, botRef } = req.body;
-    if (!telegramId || !productId || !amount || !paymentId) {
+    const { telegramId, productId, amount, paymentId, purpose, creditsCount, couponCode, botRef } = req.body;
+    if (!telegramId || !productId || !amount || (!paymentId && !purpose)) {
       return res.status(400).json({ error: 'Missing required validation parameters.' });
     }
 
-    const cleanPaymentId = String(paymentId).trim();
+    const cleanPaymentId = String(paymentId || '').trim();
+    const cleanPurpose = String(purpose || '').trim();
 
     // Validate Coupon if couponCode is supplied
     let activeCoupon: any = null;
@@ -3016,34 +3029,27 @@ apiRouter.post('/api/shop/verify-payment', async (req, res) => {
     }
 
     // 1. Double spend protection across all requests
-    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
+    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
+    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction/UTR ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
     }
 
-    // 2. Fetch from Slice Gateway API
-    let foundTxn: any = null;
-    try {
-      const res = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
-      const data = res.data;
-      if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-        const txn = data.transaction;
-        const txnAmount = Number(txn.amount);
-        if (Math.abs(txnAmount - Number(amount)) < 1.0) {
-          foundTxn = {
-            utr: String(txn.utr || txn.txnId || cleanPaymentId),
-            txn_id: String(txn.txnId || txn.utr || cleanPaymentId),
-            amount: txnAmount,
-            payer: txn.payer || ''
-          };
-        }
-      }
-    } catch (apiErr: any) {
-      console.error("[Slice Gateway Verification Request Error]", apiErr.message);
-      return res.status(502).json({ error: 'Slice payment gateway network error. Please try again in a few seconds.' });
-    }
+    // 2. Fetch from FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    const foundTxn = await verifyFamPayPayment({
+      expectedAmount: Number(amount),
+      purpose: cleanPurpose,
+      paymentId: cleanPaymentId,
+    });
 
     if (!foundTxn) {
+      if (!cleanPaymentId && cleanPurpose) {
+        return res.status(404).json({
+          code: 'PURPOSE_NOT_FOUND',
+          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`
+        });
+      }
+
       try {
         const isSubscription = productId === 'premium' || productId.startsWith('tier_');
         const user = await BotUser.findOne({ telegramId: String(telegramId) });
@@ -3064,27 +3070,23 @@ apiRouter.post('/api/shop/verify-payment', async (req, res) => {
       }
 
       return res.status(404).json({ 
-        error: 'Payment transaction not found or amount mismatch. Ensure you paid the exact amount and entered the correct UTR/ID.' 
+        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid ₹${amount} to ${FAMPAY_UPI_ID} and entered the correct UTR or FamPay Transaction ID.` 
       });
     }
 
-    // Verify double-checking on found details to confirm again
-    const finalUtr = foundTxn.utr || cleanPaymentId;
-    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const fallbackRef = cleanPaymentId || cleanPurpose;
+    const finalUtr = foundTxn.utr || fallbackRef;
+    const finalTxnId = foundTxn.txn_id || fallbackRef;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
 
-    // Check again if the matched IDs inside fampay results might be stored under another used tx record
-    const doubleSpentCheckUtr = await UsedTransaction.findOne({ transactionId: finalUtr });
-    const doubleSpentCheckTxn = await UsedTransaction.findOne({ transactionId: finalTxnId });
-    if (doubleSpentCheckUtr || doubleSpentCheckTxn) {
+    const doubleSpentCheck = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
+    if (doubleSpentCheck) {
       return res.status(400).json({ error: 'This transaction has already been verified for another purchase.' });
     }
 
-    // 3. Mark transaction as spent
-    if (finalUtr) {
-      await UsedTransaction.create({ transactionId: finalUtr, telegramId, amount: Number(amount), type: productId });
-    }
-    if (finalTxnId && finalTxnId !== finalUtr) {
-      await UsedTransaction.create({ transactionId: finalTxnId, telegramId, amount: Number(amount), type: productId });
+    // 3. Mark transaction identifiers as spent
+    for (const txKey of resolvedIds) {
+      await UsedTransaction.create({ transactionId: txKey, telegramId, amount: Number(amount), type: productId });
     }
 
     // 4. Update user profile
@@ -3875,9 +3877,9 @@ apiRouter.get('/api/super-sub/status', async (_req, res) => {
 
 apiRouter.post('/api/super-sub/verify', requireUserAuth, async (req: any, res) => {
   try {
-    const { telegramId, paymentId } = req.body;
-    if (!telegramId || !paymentId) {
-      return res.status(400).json({ error: 'Telegram ID and UTR / FamPay Transaction ID are required.' });
+    const { telegramId, paymentId, purpose } = req.body;
+    if (!telegramId || (!paymentId && !purpose)) {
+      return res.status(400).json({ error: 'Telegram ID and payment Reference Note or UTR / FamPay Transaction ID are required.' });
     }
     if (req.telegramId !== String(telegramId)) {
       return res.status(403).json({ error: 'Forbidden: You cannot verify payments for another user.' });
@@ -3888,12 +3890,13 @@ apiRouter.post('/api/super-sub/verify', requireUserAuth, async (req: any, res) =
       telegramId: String(telegramId),
       username: user?.username,
       firstName: user?.firstName,
-      paymentId: String(paymentId),
+      paymentId: paymentId ? String(paymentId) : undefined,
+      purpose: purpose ? String(purpose) : undefined,
       source: 'webapp',
     });
 
     if (!result.ok) {
-      const statusCode = result.code === 'NOT_FOUND' ? 404 : 400;
+      const statusCode = (result.code === 'NOT_FOUND' || result.code === 'PURPOSE_NOT_FOUND') ? 404 : 400;
       return res.status(statusCode).json({ error: result.error, code: result.code });
     }
 
@@ -4092,9 +4095,9 @@ apiRouter.post('/api/admin/super-subscription/remind', requireAdminAuth, async (
 
 apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => {
   try {
-    const { telegramId, amount, paymentId } = req.body;
-    if (!telegramId || !paymentId || amount === undefined) {
-      return res.status(400).json({ error: 'Telegram ID, amount, and UTR/Transaction ID are required.' });
+    const { telegramId, amount, paymentId, purpose } = req.body;
+    if (!telegramId || (!paymentId && !purpose) || amount === undefined) {
+      return res.status(400).json({ error: 'Telegram ID, amount, and Reference ID or UTR/Transaction ID are required.' });
     }
     if (req.telegramId !== String(telegramId)) {
       return res.status(403).json({ error: 'Forbidden: You cannot deposit into another user wallet.' });
@@ -4105,50 +4108,55 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
       return res.status(400).json({ error: 'Please enter a valid top-up amount between ₹1 and ₹1,00,000.' });
     }
 
-    const cleanPaymentId = String(paymentId).trim();
-    if (!cleanPaymentId) {
-      return res.status(400).json({ error: 'Valid UTR or FamPay Transaction ID is required.' });
+    const cleanPaymentId = String(paymentId || '').trim();
+    const cleanPurpose = String(purpose || '').trim();
+    if (!cleanPaymentId && !cleanPurpose) {
+      return res.status(400).json({ error: 'Valid Reference ID, UTR, or FamPay Transaction ID is required.' });
     }
 
-    // 1. Double-spend check on raw input
-    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
+    // 1. Double-spend check on raw inputs
+    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
+    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction/UTR ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
     }
 
-    // 2. Verify with FamPay Gateway API (?utr= and ?id=, allow up to 15s timeout)
-    const foundTxn = await verifyLegacyFamPayPayment(cleanPaymentId, parsedAmount);
+    // 2. Verify with FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    const foundTxn = await verifyFamPayPayment({
+      expectedAmount: parsedAmount,
+      purpose: cleanPurpose,
+      paymentId: cleanPaymentId,
+    });
 
     if (!foundTxn) {
+      if (!cleanPaymentId && cleanPurpose) {
+        return res.status(404).json({
+          code: 'PURPOSE_NOT_FOUND',
+          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`
+        });
+      }
       return res.status(404).json({
-        error: `Transaction not found on FamPay Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ${SUPER_SUB_UPI_ID} and entered a valid UTR or FamPay Transaction ID.`
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ${FAMPAY_UPI_ID} and entered a valid UTR or FamPay Transaction ID.`
       });
     }
 
-    const finalUtr = foundTxn.utr || cleanPaymentId;
-    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const fallbackRef = cleanPaymentId || cleanPurpose;
+    const finalUtr = foundTxn.utr || fallbackRef;
+    const finalTxnId = foundTxn.txn_id || fallbackRef;
     const creditAmount = Math.round(Number(foundTxn.amount || parsedAmount) * 100) / 100;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
 
     // 3. Double-spend check on resolved identifiers
-    const [dupUtr, dupTxn] = await Promise.all([
-      UsedTransaction.findOne({ transactionId: finalUtr }),
-      UsedTransaction.findOne({ transactionId: finalTxnId }),
-    ]);
-    if (dupUtr || dupTxn) {
+    const dupTxn = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
+    if (dupTxn) {
       return res.status(400).json({ error: 'This transaction has already been credited to a wallet or order.' });
     }
 
     // 4. Mark spent FIRST with unique index protection so parallel retries cannot double-credit
     try {
-      await UsedTransaction.create({
-        transactionId: finalUtr,
-        telegramId: String(telegramId),
-        amount: creditAmount,
-        type: 'wallet_deposit',
-      });
-      if (finalTxnId && finalTxnId !== finalUtr) {
+      for (const txKey of resolvedIds) {
         await UsedTransaction.create({
-          transactionId: finalTxnId,
+          transactionId: txKey,
           telegramId: String(telegramId),
           amount: creditAmount,
           type: 'wallet_deposit',

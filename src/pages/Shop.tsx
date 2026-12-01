@@ -45,6 +45,10 @@ function getTelegramAuthHeaders(tgId: string) {
   };
 }
 
+function generatePurposeCode(): string {
+  return `ENX${Math.floor(10000 + Math.random() * 90000)}`;
+}
+
 export function Shop() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -77,6 +81,8 @@ export function Shop() {
 
   // Wallet deposit state
   const [depositAmount, setDepositAmount] = useState<string>('100');
+  const [depositPurpose, setDepositPurpose] = useState<string>(() => generatePurposeCode());
+  const [showDepositUtrFallback, setShowDepositUtrFallback] = useState(false);
   const [depositUtr, setDepositUtr] = useState('');
   const [depositLoading, setDepositLoading] = useState(false);
   const [depositError, setDepositError] = useState<string | null>(null);
@@ -86,6 +92,8 @@ export function Shop() {
   // Checkout modal state
   const [checkoutItem, setCheckoutItem] = useState<CheckoutItem | null>(null);
   const [checkoutMethod, setCheckoutMethod] = useState<'balance' | 'upi'>('balance');
+  const [checkoutPurpose, setCheckoutPurpose] = useState<string>(() => generatePurposeCode());
+  const [showUtrFallback, setShowUtrFallback] = useState(false);
   const [paymentId, setPaymentId] = useState('');
   const [paymentLoading, setPaymentLoading] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
@@ -224,8 +232,10 @@ export function Shop() {
   // Checkout Modal Helpers
   const handleOpenCheckout = (item: CheckoutItem) => {
     setCheckoutItem(item);
-    // Default to Balance when user can afford it, otherwise show Balance tab with quick top-up prompt or Direct UPI
+    // Default to Balance when user can afford it, otherwise show Direct UPI
     setCheckoutMethod(inrBalance >= item.price ? 'balance' : 'upi');
+    setCheckoutPurpose(generatePurposeCode());
+    setShowUtrFallback(false);
     setPaymentId('');
     setPaymentError(null);
     setPaymentSuccess(null);
@@ -237,6 +247,7 @@ export function Shop() {
 
   const handleCloseCheckout = () => {
     setCheckoutItem(null);
+    setShowUtrFallback(false);
     setPaymentId('');
     setPaymentError(null);
     setPaymentSuccess(null);
@@ -389,10 +400,10 @@ export function Shop() {
     }
   };
 
-  const handleVerifyUpiCheckout = async () => {
+  const handleVerifyUpiCheckout = async (useManualUtr = false) => {
     if (!checkoutItem || !userId) return;
-    if (!paymentId.trim()) {
-      setPaymentError('Enter your 12-digit UTR or Transaction ID.');
+    if (useManualUtr && !paymentId.trim()) {
+      setPaymentError('Enter your 12-digit UTR or FamPay Transaction ID.');
       return;
     }
 
@@ -406,7 +417,8 @@ export function Shop() {
           '/api/super-sub/verify',
           {
             telegramId: userId,
-            paymentId: paymentId.trim(),
+            purpose: checkoutPurpose,
+            ...(useManualUtr ? { paymentId: paymentId.trim() } : {}),
           },
           { headers: getTelegramAuthHeaders(userId) }
         );
@@ -415,6 +427,7 @@ export function Shop() {
           fetchUser();
           axios.get('/api/super-sub/status').then((r) => setSuperSubStatus(r.data)).catch(() => {});
           setPaymentId('');
+          setShowUtrFallback(false);
           setTimeout(handleCloseCheckout, 3200);
         }
         return;
@@ -427,7 +440,8 @@ export function Shop() {
           telegramId: userId,
           productId: checkoutItem.id,
           amount: checkoutItem.price,
-          paymentId: paymentId.trim(),
+          purpose: checkoutPurpose,
+          ...(useManualUtr ? { paymentId: paymentId.trim() } : {}),
           creditsCount: checkoutItem.creditsCount,
           couponCode: appliedCoupon ? appliedCoupon.code : undefined,
           botRef,
@@ -439,26 +453,27 @@ export function Shop() {
         setPaymentSuccess(`Payment verified. ${checkoutItem.name} has been added to your account.`);
         fetchUser();
         setPaymentId('');
+        setShowUtrFallback(false);
         setTimeout(handleCloseCheckout, 3200);
       }
     } catch (err: any) {
+      setShowUtrFallback(true);
       setPaymentError(
         err.response?.data?.error ||
-          'Verification failed. Confirm you paid the exact amount and entered the right UTR.'
+          'No payment found yet for this reference note. Retry auto-verify after 2 seconds or enter your UTR / FamPay Transaction ID below.'
       );
     } finally {
       setPaymentLoading(false);
     }
   };
 
-  const handleWalletDeposit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const verifyWalletDepositRequest = async (useManualUtr: boolean) => {
     const numericAmt = Number(depositAmount);
     if (!Number.isFinite(numericAmt) || numericAmt <= 0) {
       setDepositError('Enter a valid amount in INR.');
       return;
     }
-    if (!depositUtr.trim()) {
+    if (useManualUtr && !depositUtr.trim()) {
       setDepositError('Enter your UTR or FamPay Transaction ID.');
       return;
     }
@@ -473,42 +488,49 @@ export function Shop() {
         {
           telegramId: userId,
           amount: numericAmt,
-          paymentId: depositUtr.trim(),
+          purpose: depositPurpose,
+          ...(useManualUtr ? { paymentId: depositUtr.trim() } : {}),
         },
         { headers: getTelegramAuthHeaders(userId) }
       );
       if (res.data?.success) {
         setDepositSuccess(res.data.message || `₹${numericAmt.toFixed(2)} credited to your wallet!`);
         setDepositUtr('');
+        setDepositPurpose(generatePurposeCode());
+        setShowDepositUtrFallback(false);
         fetchUser();
       }
     } catch (err: any) {
+      setShowDepositUtrFallback(true);
       setDepositError(
         err.response?.data?.error ||
-          'Deposit could not be verified yet. Please wait 2–3 seconds and double check your UTR or FamPay Transaction ID.'
+          'No payment found yet for this reference note. Retry auto-verify after 2 seconds or enter your UTR / FamPay Transaction ID below.'
       );
     } finally {
       setDepositLoading(false);
     }
   };
 
+  const handleWalletDeposit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await verifyWalletDepositRequest(showDepositUtrFallback && Boolean(depositUtr.trim()));
+  };
+
   const parsedDepositAmount = Math.max(1, Number(depositAmount) || 0);
   const depositUpiHandle = superSubStatus?.upiId || 'send2ayush@fam';
   const depositUpiUrl = `upi://pay?pa=${depositUpiHandle}&pn=ENCORE_XOSINT_Wallet&am=${parsedDepositAmount}&cu=INR&tn=${encodeURIComponent(
-    `Wallet Topup ${userId}`
+    depositPurpose
   )}`;
   const depositQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
     depositUpiUrl
   )}`;
 
   const isSuperSubCheckout = checkoutItem?.kind === 'super_sub';
-  const activeUpiHandle = isSuperSubCheckout ? superSubStatus?.upiId || 'send2ayush@fam' : 'ionfwarush@slc';
+  const activeUpiHandle = superSubStatus?.upiId || 'send2ayush@fam';
   const checkoutUpiUrl = checkoutItem
     ? `upi://pay?pa=${activeUpiHandle}&pn=${
         isSuperSubCheckout ? 'ENCORE_XOSINT_SuperSub' : 'ENCORE_XOSINT_Shop'
-      }&am=${checkoutItem.price}&cu=INR&tn=${encodeURIComponent(
-        `XOSINT ${checkoutItem.name.replace(/[^a-zA-Z0-9 ]/g, ' ')}`
-      )}`
+      }&am=${checkoutItem.price}&cu=INR&tn=${encodeURIComponent(checkoutPurpose)}`
     : '';
   const checkoutQrUrl = checkoutUpiUrl
     ? `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(checkoutUpiUrl)}`
@@ -1028,7 +1050,7 @@ export function Shop() {
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">Top Up INR Balance</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Pay via FamPay UPI and enter your UTR or FamPay Transaction ID to credit your wallet immediately.
+                    Scan or pay via FamPay UPI with the attached reference note, then click Verify Payment to auto-credit your wallet.
                   </p>
                 </div>
 
@@ -1096,7 +1118,7 @@ export function Shop() {
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-center sm:justify-start gap-2">
+                    <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
                       <code className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-mono font-semibold text-slate-800">
                         {depositUpiHandle}
                       </code>
@@ -1119,6 +1141,24 @@ export function Shop() {
                       </button>
                     </div>
 
+                    <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 text-xs text-slate-600">
+                      <span>Reference Note:</span>
+                      <code className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono font-bold text-slate-900">
+                        {depositPurpose}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(depositPurpose, 'wallet-purpose')}
+                        className="h-6 px-2 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-medium text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedUpi === 'wallet-purpose' ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
+
                     <a
                       href={depositUpiUrl}
                       className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
@@ -1129,34 +1169,72 @@ export function Shop() {
                   </div>
                 </div>
 
-                {/* UTR / FamPay Transaction ID Input */}
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    UTR or FamPay Transaction ID
-                  </label>
-                  <input
-                    type="text"
-                    value={depositUtr}
-                    onChange={(e) => setDepositUtr(e.target.value)}
-                    placeholder="Enter 12-digit UTR or FamPay Txn ID"
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-                  />
-                </div>
+                {!showDepositUtrFallback ? (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={depositLoading}
+                      onClick={() => verifyWalletDepositRequest(false)}
+                      className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      {depositLoading ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Checking FamPay Gateway...</span>
+                        </>
+                      ) : (
+                        <span>Verify Payment · Add ₹{parsedDepositAmount}</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowDepositUtrFallback(true)}
+                      className="w-full text-xs font-medium text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                    >
+                      Already paid? Enter UTR or FamPay Transaction ID manually
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3 pt-1">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        UTR or FamPay Transaction ID (Fallback)
+                      </label>
+                      <input
+                        type="text"
+                        value={depositUtr}
+                        onChange={(e) => setDepositUtr(e.target.value)}
+                        placeholder="Enter 12-digit UTR or FamPay Txn ID (e.g. FMPIB...)"
+                        className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                      />
+                    </div>
 
-                <button
-                  type="submit"
-                  disabled={depositLoading}
-                  className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                >
-                  {depositLoading ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Verifying with FamPay Gateway...</span>
-                    </>
-                  ) : (
-                    <span>Verify &amp; Add ₹{parsedDepositAmount} to Balance</span>
-                  )}
-                </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={depositLoading}
+                        onClick={() => verifyWalletDepositRequest(false)}
+                        className="h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <span>Retry Auto-Verify</span>
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={depositLoading}
+                        className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      >
+                        {depositLoading ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Verifying with FamPay...</span>
+                          </>
+                        ) : (
+                          <span>Verify with UTR / Txn ID</span>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </form>
             </div>
 
@@ -1544,6 +1622,23 @@ export function Shop() {
                         )}
                       </button>
                     </div>
+                    <div className="flex items-center gap-1.5 text-xs text-slate-600">
+                      <span>Reference Note:</span>
+                      <code className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono font-bold text-slate-900">
+                        {checkoutPurpose}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(checkoutPurpose, 'checkout-purpose')}
+                        className="h-6 px-2 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-medium text-slate-700 inline-flex items-center cursor-pointer"
+                      >
+                        {copiedUpi === 'checkout-purpose' ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
                     <a
                       href={checkoutUpiUrl}
                       className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
@@ -1553,42 +1648,73 @@ export function Shop() {
                     </a>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-slate-700">
-                      {isSuperSubCheckout
-                        ? '12-Digit UTR or FamPay Transaction ID'
-                        : '12-Digit UTR / Reference ID'}
-                    </label>
-                    <input
-                      type="text"
-                      value={paymentId}
-                      onChange={(e) => setPaymentId(e.target.value)}
-                      placeholder={
-                        isSuperSubCheckout ? 'Enter UTR or FamPay Txn ID' : 'e.g. 627546785553'
-                      }
-                      className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-                    />
-                  </div>
+                  {!showUtrFallback ? (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={paymentLoading}
+                        onClick={() => handleVerifyUpiCheckout(false)}
+                        className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      >
+                        {paymentLoading ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Checking FamPay Gateway...</span>
+                          </>
+                        ) : (
+                          <span>Verify Payment</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowUtrFallback(true)}
+                        className="w-full text-xs font-medium text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                      >
+                        Already paid? Enter UTR or FamPay Transaction ID manually
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          12-Digit UTR or FamPay Transaction ID (Fallback)
+                        </label>
+                        <input
+                          type="text"
+                          value={paymentId}
+                          onChange={(e) => setPaymentId(e.target.value)}
+                          placeholder="e.g. 627546785553 or FMPIB..."
+                          className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                        />
+                      </div>
 
-                  <button
-                    type="button"
-                    disabled={paymentLoading}
-                    onClick={handleVerifyUpiCheckout}
-                    className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                  >
-                    {paymentLoading ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>
-                          {isSuperSubCheckout
-                            ? 'Verifying with FamPay...'
-                            : 'Verifying with Slice Gateway...'}
-                        </span>
-                      </>
-                    ) : (
-                      <span>Verify &amp; Activate Order</span>
-                    )}
-                  </button>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={paymentLoading}
+                          onClick={() => handleVerifyUpiCheckout(false)}
+                          className="h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <span>Retry Auto-Verify</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={paymentLoading}
+                          onClick={() => handleVerifyUpiCheckout(true)}
+                          className="h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                        >
+                          {paymentLoading ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Verifying with FamPay...</span>
+                            </>
+                          ) : (
+                            <span>Verify with UTR / Txn ID</span>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
