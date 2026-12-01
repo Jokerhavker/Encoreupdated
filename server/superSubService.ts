@@ -97,10 +97,12 @@ export function buildSuperSubUpiQrUrl(): { upiString: string; qrCodeUrl: string 
 }
 
 function parseFamPayAmount(val: any): number {
-  if (typeof val === "number") return val;
+  if (typeof val === "number") return Number.isFinite(val) ? val : NaN;
   if (typeof val === "string") {
     const cleaned = val.replace(/[^0-9.-]/g, "");
-    return Number(cleaned);
+    if (!cleaned || cleaned === "-" || cleaned === ".") return NaN;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : NaN;
   }
   return NaN;
 }
@@ -119,17 +121,47 @@ function extractMatchedFamPayTxn(data: any, expectedAmount: number, cleanPayment
     candidates.push(...data.data);
   } else if (data.data && typeof data.data === "object") {
     candidates.push(data.data);
-  } else if (data.found === true || data.success === true || data.status === "VERIFIED" || data.amount !== undefined || data.utr || data.txn_id || data.id) {
+  } else if (
+    data.found === true ||
+    data.success === true ||
+    data.status === "VERIFIED" ||
+    data.money !== undefined ||
+    data.amount !== undefined ||
+    data.utr ||
+    data.txn_id ||
+    data.id
+  ) {
     candidates.push(data);
   }
 
   for (const item of candidates) {
     if (!item || typeof item !== "object") continue;
-    const rawAmt = item.amount ?? item.amt ?? item.txnAmount ?? item.value;
+
+    const statusStr = String(item.Payment ?? item.payment ?? item.status ?? "").trim().toLowerCase();
+    if (
+      statusStr &&
+      ["failed", "fail", "pending", "cancelled", "canceled", "rejected", "error"].includes(statusStr)
+    ) {
+      continue;
+    }
+
+    const rawAmt = item.money ?? item.amount ?? item.amt ?? item.txnAmount ?? item.value;
     const txnAmount = parseFamPayAmount(rawAmt);
-    if (!isNaN(txnAmount) && Math.abs(txnAmount - Number(expectedAmount)) < 1.0) {
-      const utr = String(item.utr || item.utr_number || item.utrNumber || item.refId || item.txn_id || item.transaction_id || item.txnId || item.id || cleanPaymentId).trim();
-      const txnId = String(item.txn_id || item.transaction_id || item.txnId || item.id || item.order_id || utr || cleanPaymentId).trim();
+    if (!isNaN(txnAmount) && txnAmount > 0 && Math.abs(txnAmount - Number(expectedAmount)) < 1.0) {
+      const utr = String(
+        item.utr ||
+          item.utr_number ||
+          item.utrNumber ||
+          item.refId ||
+          item.txn_id ||
+          item.transaction_id ||
+          item.txnId ||
+          item.id ||
+          cleanPaymentId
+      ).trim();
+      const txnId = String(
+        item.txn_id || item.transaction_id || item.txnId || item.id || item.order_id || utr || cleanPaymentId
+      ).trim();
       return {
         utr: utr || cleanPaymentId,
         txn_id: txnId || cleanPaymentId,
