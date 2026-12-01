@@ -410,6 +410,130 @@ async function showBalanceMenu(ctx: any) {
   }
 }
 
+function escapeBotMarkdown(text: string): string {
+  return String(text || "").replace(/([_*`\[])/g, "\\$1");
+}
+
+// Render clean, compact Start Menu with Name, Balance & VIP Status
+async function showStartMenu(ctx: any, extraReplyOpts: any = {}) {
+  const appUrl = getAppUrl();
+  const userId = String(ctx.from?.id || "");
+  const shopUrl = `${appUrl}/shop?userid=${userId}`;
+
+  let userDoc: any = null;
+  try {
+    if (userId) {
+      userDoc = await BotUser.findOne({ telegramId: userId }).lean();
+    }
+  } catch {}
+
+  const rawName =
+    [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(" ").trim() ||
+    userDoc?.firstName ||
+    "User";
+  const safeName = escapeBotMarkdown(rawName);
+  const inrBalance = Number(userDoc?.inrBalance || 0);
+
+  const superSubActive = isActiveSuperSubscriber(userDoc);
+  const isVipActive =
+    Boolean(userDoc?.isPremium) &&
+    (!userDoc?.premiumExpiresAt || new Date(userDoc.premiumExpiresAt).getTime() > Date.now());
+
+  let vipStatusText = "Standard";
+  if (superSubActive) {
+    vipStatusText = "🔥 Super Subscriber (10x)";
+  } else if (isVipActive) {
+    let tierLabel = "VIP Active";
+    if (userDoc?.premiumTier) {
+      try {
+        const tiersSetting = await Setting.findOne({ key: "subscriptionTiers" }).lean();
+        const tiers = Array.isArray((tiersSetting as any)?.value) ? (tiersSetting as any).value : [];
+        const matched = tiers.find((t: any) => t.id === userDoc.premiumTier);
+        if (matched?.name) tierLabel = String(matched.name);
+      } catch {}
+    }
+    vipStatusText = `👑 ${escapeBotMarkdown(tierLabel)}`;
+  }
+
+  const startText =
+    `✨ *ENCORE XOSINT*\n\n` +
+    `👤 *Name:* ${safeName}\n` +
+    `💳 *Balance:* ₹${inrBalance.toFixed(2)}\n` +
+    `👑 *VIP Status:* ${vipStatusText}\n\n` +
+    `_Choose an option below or run any command._`;
+
+  const keyboard = {
+    inline_keyboard: [
+      [
+        { text: "👤 My Profile", callback_data: "view_profile", style: "success" } as any,
+        { text: "💰 Balance", callback_data: "view_balance", style: "primary" } as any,
+      ],
+      [{ text: "🛒 Open Shop WebApp", web_app: { url: shopUrl }, style: "success" } as any],
+      [{ text: "⚙️ More Options", callback_data: "view_more_options", style: "primary" } as any],
+    ],
+  };
+
+  const payload = {
+    ...extraReplyOpts,
+    parse_mode: "Markdown",
+    _skipSuperSubButton: true,
+    reply_markup: keyboard,
+  };
+
+  if (ctx.callbackQuery && ctx.callbackQuery.message) {
+    await ctx.editMessageText(startText, payload).catch(() => {});
+  } else {
+    await ctx.reply(startText, payload).catch(() => {});
+  }
+}
+
+// Render More Options menu containing secondary tools, admin panel (admins only), and super subscription
+async function showMoreOptionsMenu(ctx: any) {
+  const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  if (isGroup) return;
+
+  const appUrl = getAppUrl();
+  const userId = String(ctx.from?.id || "");
+  const mirrorsUrl = `${appUrl}/mirrors?userid=${userId}`;
+  const massRunUrl = `${appUrl}/mass-run?userid=${userId}`;
+  const isAdminUser = isBotSuperAdmin(userId);
+
+  const superSubState = await getSuperSubStatus().catch(() => null);
+  const canCheckoutSuperSub = superSubState ? !superSubState.isSoldOut : false;
+
+  const buttons: any[] = [
+    [{ text: "🤖 MAKE YOUR OWN BOT", web_app: { url: mirrorsUrl } } as any],
+    [{ text: "🔎 MASS SEARCH", web_app: { url: massRunUrl } } as any],
+    [{ text: "ℹ️ Help Center", callback_data: "view_help", style: "primary" } as any],
+  ];
+
+  if (isAdminUser) {
+    buttons.push([{ text: "👑 Admin Panel", callback_data: "admin_main_menu" } as any]);
+  }
+
+  if (canCheckoutSuperSub) {
+    buttons.push([{ text: "CHECKOUT SUPER SUBSCRIPTION", callback_data: "checkout_super_sub" } as any]);
+  }
+
+  buttons.push([{ text: "🔙 Back to Start", callback_data: "view_start", style: "danger" } as any]);
+
+  const text =
+    `⚙️ *More Options*\n\n` +
+    `Access bot clones, bulk search, command help${canCheckoutSuperSub ? ", and limited-time offers" : ""}.`;
+
+  const payload = {
+    parse_mode: "Markdown",
+    _skipSuperSubButton: true,
+    reply_markup: { inline_keyboard: buttons },
+  };
+
+  if (ctx.callbackQuery && ctx.callbackQuery.message) {
+    await ctx.editMessageText(text, payload).catch(() => {});
+  } else {
+    await ctx.reply(text, payload).catch(() => {});
+  }
+}
+
 // Limited-Time Super Subscription Offer & FamPay QR Checkout
 async function showSuperSubCheckout(ctx: any) {
   const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
@@ -1325,7 +1449,10 @@ export async function initializeBot() {
 
         const markup = {
           inline_keyboard: [
-            [{ text: "🔙 Back to Start", callback_data: "view_start", style: "danger" } as any],
+            [
+              { text: "⚙️ More Options", callback_data: "view_more_options" } as any,
+              { text: "🔙 Back to Start", callback_data: "view_start", style: "danger" } as any,
+            ],
           ],
         };
 
@@ -1629,48 +1756,22 @@ export async function initializeBot() {
 
   bot.action("view_help", showHelp);
 
+  bot.action("view_more_options", async (ctx) => {
+    try {
+      await showMoreOptionsMenu(ctx);
+      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
+    } catch (e: any) {
+      console.log("More options error:", e.message);
+      if (ctx.callbackQuery) await ctx.answerCbQuery("Error loading options").catch(() => ({}));
+    }
+  });
+
   bot.action("view_start", async (ctx) => {
     try {
       const isGroup =
         ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
       if (!isGroup) {
-        const appUrl = getAppUrl();
-        const userId = String(ctx.from?.id || "");
-        const shopUrl = `${appUrl}/shop?userid=${userId}`;
-        const massRunUrl = `${appUrl}/mass-run?userid=${userId}`;
-        const isAdminUser = isBotSuperAdmin(ctx.from?.id);
-        const buttons: any[] = [
-          [{ text: "🤖 MAKE YOUR OWN BOT", web_app: { url: `${appUrl}/mirrors?userid=${userId}` } } as any],
-          [{ text: "🔎 MASS SEARCH", web_app: { url: massRunUrl } } as any],
-          [
-            { text: "👤 My Profile", callback_data: "view_profile", style: "success" } as any,
-            { text: "💰 Balance", callback_data: "view_balance", style: "primary" } as any,
-          ],
-          [{ text: "🛒 Open Shop WebApp", web_app: { url: shopUrl }, style: "success" } as any],
-          [{ text: "ℹ️ Help Center", callback_data: "view_help", style: "primary" } as any],
-        ];
-
-        // Insert Admin Panel button visible ONLY to the two super admins
-        if (isAdminUser) {
-          buttons.splice(3, 0, [{ text: "👑 Admin Panel", callback_data: "admin_main_menu" } as any]);
-        }
-
-        const markup = {
-          inline_keyboard: buttons,
-        };
-        const txt =
-          "✨ *Welcome to ENCORE XOSINT* ✨\n\n✅ *Status:* Bot is fully operational.\n\nYou can get multiple information using this bot. Try exploring some commands or use /help to see how it works!";
-        if (ctx.callbackQuery && ctx.callbackQuery.message) {
-          await ctx.editMessageText(txt, {
-            parse_mode: "Markdown",
-            reply_markup: markup,
-          });
-        } else {
-          await ctx.reply(txt, {
-            parse_mode: "Markdown",
-            reply_markup: markup,
-          });
-        }
+        await showStartMenu(ctx);
       }
       if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
     } catch (e: any) {
@@ -3014,73 +3115,12 @@ export async function initializeBot() {
             return;
           }
 
-          const appUrl = getAppUrl();
-          const uid = ctx.from?.id || "";
-          const mirrorsUrl = `${appUrl}/mirrors?userid=${uid}`;
-          const massRunUrl = `${appUrl}/mass-run?userid=${uid}`;
-          const shopUrl = `${appUrl}/shop?userid=${uid}`;
-          const isAdminUser = isBotSuperAdmin(ctx.from?.id);
-
-          const menuButtons: any[] = [
-            [
-              {
-                text: "🤖 MAKE YOUR OWN BOT",
-                web_app: { url: mirrorsUrl },
-              } as any,
-            ],
-            [
-              {
-                text: "🔎 MASS SEARCH",
-                web_app: { url: massRunUrl },
-              } as any,
-            ],
-            [
-              {
-                text: "👤 My Profile",
-                callback_data: "view_profile",
-                style: "success",
-              } as any,
-              {
-                text: "💰 Balance",
-                callback_data: "view_balance",
-                style: "primary",
-              } as any,
-            ],
-            [
-              {
-                text: "🛒 Open Shop WebApp",
-                web_app: { url: shopUrl },
-                style: "success",
-              } as any,
-            ],
-            [
-              {
-                text: "ℹ️ Help Center",
-                callback_data: "view_help",
-                style: "primary",
-              } as any,
-            ],
-          ];
-
-          // Insert Super Admin Panel button visible ONLY to the two super admins
-          if (isAdminUser) {
-            menuButtons.splice(3, 0, [
-              {
-                text: "👑 Admin Panel",
-                callback_data: "admin_main_menu",
-              } as any,
-            ]);
+          if (param && param.startsWith("more")) {
+            return showMoreOptionsMenu(ctx);
           }
 
-          await ctx.reply(
-            "✨ *Welcome to ENCORE XOSINT* ✨\n\n✅ *Status:* Bot is fully operational.\n\nYou can get multiple information using this bot. Try exploring some commands or use /help to see how it works!",
-            {
-              ...replyOptions,
-              reply_markup: {
-                inline_keyboard: menuButtons,
-              },
-            },
-          );
+          await showStartMenu(ctx, replyOptions);
+          return;
         } else {
           const commands = await Command.find({});
           let txt = "⚡️ *ENCORE XOSINT - Available Commands* ⚡\n\n";
