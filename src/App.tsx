@@ -21,6 +21,7 @@ import { MirrorAdmin } from './pages/MirrorAdmin';
 import Donate from './pages/Donate';
 import { Donations } from './pages/Donations';
 import { MassApiRunner } from './pages/MassApiRunner';
+import { SuperSubscription } from './pages/SuperSubscription';
 
 function WebappMaintenanceGuard({ children }: { children: React.ReactNode }) {
   const [maintenance, setMaintenance] = useState<boolean>(false);
@@ -101,6 +102,7 @@ export default function App() {
             <Route path="store-management" element={<StoreManagement />} />
             <Route path="transactions" element={<Transactions />} />
             <Route path="donations" element={<Donations />} />
+            <Route path="super-subscription" element={<SuperSubscription />} />
           </Route>
         </Route>
       </Routes>

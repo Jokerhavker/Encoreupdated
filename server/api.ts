@@ -5,8 +5,19 @@ import axios from 'axios';
 import { Telegraf } from 'telegraf';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
-import { connectDB, Command, BotUser, BotGroup, Setting, Statlog, UsedTransaction, BroadcastHistory, Coupon, MirrorBot, MirrorWallet, MirrorWithdrawalRequest, Donation, setCachedAppUrl, getCachedAppUrl } from './db.js';
+import { connectDB, Command, BotUser, BotGroup, Setting, Statlog, UsedTransaction, BroadcastHistory, Coupon, MirrorBot, MirrorWallet, MirrorWithdrawalRequest, Donation, SuperSubscriptionPurchase, setCachedAppUrl, getCachedAppUrl } from './db.js';
 import { getBot, setupWebhook } from './bot.js';
+import {
+  SUPER_SUB_MAX_SLOTS,
+  SUPER_SUB_PRICE,
+  SUPER_SUB_DURATION_DAYS,
+  SUPER_SUB_UPI_ID,
+  SUPER_SUB_PRODUCT_ID,
+  getSuperSubStatus,
+  isActiveSuperSubscriber,
+  getEffectiveCommandDailyLimit,
+  purchaseSuperSubscription,
+} from './superSubService.js';
 import { 
   startMirrorBot, 
   stopMirrorBot, 
@@ -1104,7 +1115,7 @@ function getClientIp(req: express.Request): string {
 }
 
 // IP check middleware for administrative APIs
-apiRouter.use(['/api/stats/dashboard', '/api/commands', '/api/users', '/api/groups', '/api/settings', '/api/broadcast', '/api/coupons'], (req, res, next) => {
+apiRouter.use(['/api/stats/dashboard', '/api/commands', '/api/users', '/api/groups', '/api/settings', '/api/broadcast', '/api/coupons', '/api/admin/super-subscription'], (req, res, next) => {
   const ip = getClientIp(req);
   const now = Date.now();
   const status = ipAttempts.get(ip);
@@ -2970,6 +2981,9 @@ apiRouter.post('/api/shop/verify-payment', async (req, res) => {
     const isSubscriptionRequest = productId === 'premium' || productId.startsWith('tier_');
     if (isSubscriptionRequest) {
       const user = await BotUser.findOne({ telegramId: String(telegramId) });
+      if (user && isActiveSuperSubscriber(user)) {
+        return res.status(400).json({ error: 'You already hold an active Super Subscription with maximum privileges.' });
+      }
       if (user && user.isPremium && user.premiumTier) {
         const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
         const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
@@ -3525,22 +3539,25 @@ apiRouter.get('/api/mass-run/profile', requireUserAuth, async (req: any, res) =>
     }
 
     // Determine premium tier
-    let isPremiumActive = user.isPremium;
-    if (isPremiumActive && user.premiumExpiresAt && new Date(user.premiumExpiresAt).getTime() < Date.now()) {
+    const superSubActive = isActiveSuperSubscriber(user);
+    let isPremiumActive = user.isPremium || superSubActive;
+    if (isPremiumActive && (user.superSubExpiresAt || user.premiumExpiresAt) && new Date(user.superSubExpiresAt || user.premiumExpiresAt).getTime() < Date.now()) {
       isPremiumActive = false;
     }
 
     const rawTier = (user.premiumTier || "").toLowerCase();
     let computedTier: "TRIAL" | "BASIC" | "GOLD" | "MAX" | null = null;
     
-    if (isPremiumActive) {
+    if (superSubActive) {
+      computedTier = "MAX";
+    } else if (isPremiumActive) {
       if (rawTier.includes("trial")) {
         computedTier = "TRIAL";
       } else if (rawTier.includes("basic")) {
         computedTier = "BASIC";
       } else if (rawTier.includes("gold")) {
         computedTier = "GOLD";
-      } else if (rawTier.includes("max") || rawTier.includes("premium")) {
+      } else if (rawTier.includes("max") || rawTier.includes("premium") || rawTier.includes("super_subscription")) {
         computedTier = "MAX";
       } else {
         // Fallback for valid premium status with unknown tier name
@@ -3563,7 +3580,7 @@ apiRouter.get('/api/mass-run/profile', requireUserAuth, async (req: any, res) =>
         let override = user.commandCredits?.find((c: any) => c.command === cmdDef.command);
         let usage = user.commandUsage?.find((u: any) => u.command === cmdDef.command);
         let usedToday = usage && usage.lastResetDate === today ? usage.used : 0;
-        let limit = override ? override.dailyLimit : cmdDef.defaultDailyCredits;
+        let limit = getEffectiveCommandDailyLimit(user, cmdDef.defaultDailyCredits, override?.dailyLimit);
         let isUnlimited = override ? override.isUnlimited : false;
 
         if (isUnlimited) {
@@ -3586,6 +3603,7 @@ apiRouter.get('/api/mass-run/profile', requireUserAuth, async (req: any, res) =>
         username: user.username,
         firstName: user.firstName,
         isPremium: isPremiumActive,
+        isSuperSubscriber: superSubActive,
         premiumTier: user.premiumTier,
         membershipType: computedTier,
         isAdmin: user.isAdmin
@@ -3616,22 +3634,25 @@ apiRouter.post('/api/mass-run/execute', requireUserAuth, async (req: any, res) =
     }
 
     // 2. Resolve Active Sub Tier
-    let isPremiumActive = user.isPremium;
-    if (isPremiumActive && user.premiumExpiresAt && new Date(user.premiumExpiresAt).getTime() < Date.now()) {
+    const superSubActive = isActiveSuperSubscriber(user);
+    let isPremiumActive = user.isPremium || superSubActive;
+    if (isPremiumActive && (user.superSubExpiresAt || user.premiumExpiresAt) && new Date(user.superSubExpiresAt || user.premiumExpiresAt).getTime() < Date.now()) {
       isPremiumActive = false;
     }
 
     const rawTier = (user.premiumTier || "").toLowerCase();
     let computedTier: "TRIAL" | "BASIC" | "GOLD" | "MAX" | null = null;
     
-    if (isPremiumActive) {
+    if (superSubActive) {
+      computedTier = "MAX";
+    } else if (isPremiumActive) {
       if (rawTier.includes("trial")) {
         computedTier = "TRIAL";
       } else if (rawTier.includes("basic")) {
         computedTier = "BASIC";
       } else if (rawTier.includes("gold")) {
         computedTier = "GOLD";
-      } else if (rawTier.includes("max") || rawTier.includes("premium")) {
+      } else if (rawTier.includes("max") || rawTier.includes("premium") || rawTier.includes("super_subscription")) {
         computedTier = "MAX";
       } else {
         computedTier = "GOLD";
@@ -3679,7 +3700,7 @@ apiRouter.post('/api/mass-run/execute', requireUserAuth, async (req: any, res) =
       let override = user.commandCredits?.find((c: any) => c.command === command);
       let usage = user.commandUsage?.find((u: any) => u.command === command);
       let usedToday = usage && usage.lastResetDate === today ? usage.used : 0;
-      let limit = override ? override.dailyLimit : cmdDef.defaultDailyCredits;
+      let limit = getEffectiveCommandDailyLimit(user, cmdDef.defaultDailyCredits, override?.dailyLimit);
       let isUnlimited = override ? override.isUnlimited : false;
 
       if (!isUnlimited) {
@@ -3745,7 +3766,7 @@ apiRouter.post('/api/mass-run/execute', requireUserAuth, async (req: any, res) =
         let override = user.commandCredits?.find((c: any) => c.command === command);
         let usage = user.commandUsage?.find((u: any) => u.command === command);
         let usedToday = usage && usage.lastResetDate === today ? usage.used : 0;
-        let limit = override ? override.dailyLimit : cmdDef.defaultDailyCredits;
+        let limit = getEffectiveCommandDailyLimit(user, cmdDef.defaultDailyCredits, override?.dailyLimit);
         let isUnlimited = override ? override.isUnlimited : false;
 
         if (!isUnlimited) {
@@ -3826,4 +3847,241 @@ apiRouter.get('/api/mass-run/history', requireUserAuth, async (req: any, res) =>
     res.status(500).json({ error: err.message });
   }
 });
+
+// ==========================================
+// LIMITED-TIME SUPER SUBSCRIPTION ENDPOINTS
+// ==========================================
+
+apiRouter.get('/api/super-sub/status', async (_req, res) => {
+  try {
+    const status = await getSuperSubStatus();
+    res.json({
+      available: !status.isSoldOut,
+      soldCount: status.soldCount,
+      maxSlots: status.maxSlots,
+      remainingSlots: status.remainingSlots,
+      isSoldOut: status.isSoldOut,
+      price: SUPER_SUB_PRICE,
+      durationDays: SUPER_SUB_DURATION_DAYS,
+      upiId: SUPER_SUB_UPI_ID,
+      productId: SUPER_SUB_PRODUCT_ID,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/super-sub/verify', requireUserAuth, async (req: any, res) => {
+  try {
+    const { telegramId, paymentId } = req.body;
+    if (!telegramId || !paymentId) {
+      return res.status(400).json({ error: 'Telegram ID and UTR / FamPay Transaction ID are required.' });
+    }
+    if (req.telegramId !== String(telegramId)) {
+      return res.status(403).json({ error: 'Forbidden: You cannot verify payments for another user.' });
+    }
+
+    const user = await BotUser.findOne({ telegramId: String(telegramId) });
+    const result = await purchaseSuperSubscription({
+      telegramId: String(telegramId),
+      username: user?.username,
+      firstName: user?.firstName,
+      paymentId: String(paymentId),
+      source: 'webapp',
+    });
+
+    if (!result.ok) {
+      const statusCode = result.code === 'NOT_FOUND' ? 404 : 400;
+      return res.status(statusCode).json({ error: result.error, code: result.code });
+    }
+
+    res.json({
+      success: true,
+      slotNumber: result.slotNumber,
+      soldCount: result.soldCount,
+      remainingSlots: result.remainingSlots,
+      isSoldOut: result.isSoldOut,
+      expiresAt: result.expiresAt,
+      utr: result.utr,
+      txnId: result.txnId,
+      message: `Super Subscription Slot #${result.slotNumber}/3 activated! Valid for 3 months with 10x daily credits.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/api/admin/super-subscription', requireAdminAuth, async (_req, res) => {
+  try {
+    const [status, buyers, totalBotUsers, reminderSetting] = await Promise.all([
+      getSuperSubStatus(),
+      SuperSubscriptionPurchase.find().sort({ slotNumber: 1 }).lean(),
+      BotUser.countDocuments({ isBanned: { $ne: true } }),
+      Setting.findOne({ key: 'superSubReminderStatus' }).lean(),
+    ]);
+
+    const totalRevenue = buyers.reduce((sum: number, b: any) => sum + (Number(b.amount) || SUPER_SUB_PRICE), 0);
+
+    res.json({
+      soldCount: status.soldCount,
+      maxSlots: status.maxSlots,
+      remainingSlots: status.remainingSlots,
+      isSoldOut: status.isSoldOut,
+      price: SUPER_SUB_PRICE,
+      durationDays: SUPER_SUB_DURATION_DAYS,
+      upiId: SUPER_SUB_UPI_ID,
+      gatewayApi: 'https://fammapi.vercel.app/fampay',
+      totalRevenue,
+      totalBotUsers,
+      buyers,
+      reminderStatus: (reminderSetting as any)?.value || null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/admin/super-subscription/remind', requireAdminAuth, async (_req, res) => {
+  try {
+    const status = await getSuperSubStatus();
+    if (status.isSoldOut) {
+      return res.status(400).json({
+        error: 'Super Subscription is already sold out (3/3). Reminders are disabled.',
+      });
+    }
+
+    const bot = getBot();
+    if (!bot) {
+      return res.status(500).json({ error: 'Main Telegram bot instance is not running.' });
+    }
+
+    const buyers = await SuperSubscriptionPurchase.find().select('telegramId').lean();
+    const buyerIds = new Set(buyers.map((b: any) => String(b.telegramId)));
+
+    const users = await BotUser.find({ isBanned: { $ne: true } }).select('telegramId firstName').lean();
+    const targets = users.filter((u: any) => u.telegramId && !buyerIds.has(String(u.telegramId)));
+
+    const initialStatus = {
+      status: 'sending',
+      total: targets.length,
+      sent: 0,
+      failed: 0,
+      startedAt: new Date().toISOString(),
+      completedAt: null as string | null,
+    };
+
+    await Setting.findOneAndUpdate(
+      { key: 'superSubReminderStatus' },
+      { value: initialStatus },
+      { upsert: true }
+    );
+
+    const remaining = status.remainingSlots;
+    const decoratedMessage =
+      `🔥 *LIMITED TIME OFFER — SUPER SUBSCRIPTION* 🔥\n\n` +
+      `⏳ *Hurry! Only ${remaining} out of ${SUPER_SUB_MAX_SLOTS} slots remaining!*\n\n` +
+      `Get the ultimate *ENCORE XOSINT* upgrade for **3 Full Months** at just *₹${SUPER_SUB_PRICE}*:\n\n` +
+      `✨ *What You Unlock:*\n` +
+      `🔓 *All Locked Features Unlocked* — Private chat API commands, Paid commands, MAX Mass Search & VIP discounts\n` +
+      `⚡ *10× Daily Credits* on ALL commands (\`Normal Credits × 10\`) every single day for 3 Months\n\n` +
+      `🚨 *First 3 Buyers Only!* Once 3/3 slots are claimed, this offer and checkout button disappear forever.\n\n` +
+      `Tap *Buy Now* below to claim your slot before it sells out:`;
+
+    const startTime = Date.now();
+
+    // Execute DM broadcast in background so admin request responds cleanly without timeouts
+    (async () => {
+      let sent = 0;
+      let failed = 0;
+
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        try {
+          await bot.telegram.sendMessage(String(target.telegramId), decoratedMessage, {
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: `🛒 Buy Now — ₹${SUPER_SUB_PRICE} (3 Months)`, callback_data: 'checkout_super_sub' }],
+              ],
+            },
+          });
+          sent++;
+        } catch (err: any) {
+          if (err?.response?.error_code === 429) {
+            const retryAfter = err.response?.parameters?.retry_after || 3;
+            await new Promise((r) => setTimeout(r, retryAfter * 1000));
+            try {
+              await bot.telegram.sendMessage(String(target.telegramId), decoratedMessage, {
+                parse_mode: 'Markdown',
+                reply_markup: {
+                  inline_keyboard: [
+                    [{ text: `🛒 Buy Now — ₹${SUPER_SUB_PRICE} (3 Months)`, callback_data: 'checkout_super_sub' }],
+                  ],
+                },
+              });
+              sent++;
+            } catch {
+              failed++;
+            }
+          } else {
+            failed++;
+          }
+        }
+
+        if ((i + 1) % 20 === 0) {
+          await Setting.findOneAndUpdate(
+            { key: 'superSubReminderStatus' },
+            {
+              value: {
+                status: 'sending',
+                total: targets.length,
+                sent,
+                failed,
+                startedAt: initialStatus.startedAt,
+                completedAt: null,
+              },
+            },
+            { upsert: true }
+          ).catch(() => {});
+        }
+
+        await new Promise((r) => setTimeout(r, 45));
+      }
+
+      const finalStatus = {
+        status: 'completed',
+        total: targets.length,
+        sent,
+        failed,
+        startedAt: initialStatus.startedAt,
+        completedAt: new Date().toISOString(),
+      };
+
+      await Setting.findOneAndUpdate(
+        { key: 'superSubReminderStatus' },
+        { value: finalStatus },
+        { upsert: true }
+      ).catch(() => {});
+
+      await BroadcastHistory.create({
+        message: `[Super Sub Reminder] ${remaining}/3 slots left`,
+        target: 'users',
+        totalUsers: targets.length,
+        successUsers: sent,
+        failedUsers: failed,
+        timeTakenMs: Date.now() - startTime,
+        status: 'completed',
+      }).catch(() => {});
+    })();
+
+    res.json({
+      success: true,
+      totalUsers: targets.length,
+      message: `Sending Super Subscription reminder to ${targets.length} bot users privately.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 

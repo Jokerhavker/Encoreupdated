@@ -2,7 +2,13 @@ import { Telegraf, Markup } from "telegraf";
 import axios from "axios";
 import mongoose from "mongoose";
 import { MirrorBot, Command, BotUser, BotGroup, Setting, Statlog, PendingAction, connectDB, MirrorWallet, MirrorWithdrawalRequest, UsedTransaction, Coupon, getCachedAppUrl } from "./db.js";
-import { isMemberOfChannel } from "./bot.js";
+import { isMemberOfChannel, getBot } from "./bot.js";
+import {
+  refreshSuperSubCache,
+  isActiveSuperSubscriber,
+  getEffectiveCommandDailyLimit,
+  appendSuperSubButtonToExtra,
+} from "./superSubService.js";
 
 const activeMirroredBots = new Map<string, Telegraf>();
 
@@ -194,6 +200,34 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
   }
 
   const bot = new Telegraf(token);
+  await refreshSuperSubCache().catch(() => {});
+
+  // Global CHECKOUT SUPER SUBSCRIPTION button injector for mirror bots (deep-links to main bot PM)
+  bot.use(async (ctx, next) => {
+    let mainBotUsername = "EncoreXosintBot";
+    try {
+      const mainBot = getBot();
+      if (mainBot?.botInfo?.username) {
+        mainBotUsername = mainBot.botInfo.username;
+      }
+    } catch (e) {}
+
+    const wrapMethod = (origFn: any) => {
+      if (!origFn) return origFn;
+      return async function (this: any, firstArg: any, extra: any) {
+        // Force URL deep-link to main bot PM so mirror bot users go straight to FamPay checkout
+        const enrichedExtra = appendSuperSubButtonToExtra(extra, true, mainBotUsername);
+        return await origFn.call(this, firstArg, enrichedExtra);
+      };
+    };
+
+    if (ctx.reply) ctx.reply = wrapMethod(ctx.reply);
+    if (ctx.replyWithDocument) ctx.replyWithDocument = wrapMethod(ctx.replyWithDocument);
+    if (ctx.replyWithPhoto) ctx.replyWithPhoto = wrapMethod(ctx.replyWithPhoto);
+    if (ctx.editMessageText) ctx.editMessageText = wrapMethod(ctx.editMessageText);
+
+    return next();
+  });
 
   // 1. Setup global interaction & tracking middleware
   bot.use(async (ctx, next) => {
@@ -414,9 +448,10 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
       userDoc = await BotUser.create({ telegramId: userId, firstName: ctx.from?.first_name });
     }
 
+    const superSubActive = isActiveSuperSubscriber(userDoc);
     let profileText = `👤 *Your Profile*\n\n` +
       `🔑 *Telegram ID:* \`${userId}\`\n` +
-      `👑 *Role:* ${userDoc.isAdmin ? "Admin" : userDoc.isPremium ? "Premium member" : "Free User"}\n` +
+      `👑 *Role:* ${userDoc.isAdmin ? "Admin" : superSubActive ? "🔥 Super Subscriber (10x Credits)" : userDoc.isPremium ? "Premium member" : "Free User"}\n` +
       `💰 *ENC Coins:* ${userDoc.encCoins || 0}\n\n` +
       `👥 *Daily Group Credits (This Bot)*\n` +
       `• Limit: ${doc.defaultGroupCredits || 50} searches/day\n\n`;
@@ -424,13 +459,14 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
     // Loop commands
     const defaultCommands = await Command.find({ isCreditBased: true });
     if (defaultCommands.length > 0) {
-      profileText += `⚡️ *Command Credits*\n`;
+      profileText += `⚡️ *Command Credits${superSubActive ? " (10× Super Multiplier Active)" : ""}*\n`;
       for (const cmd of defaultCommands) {
         if (doc.plan !== 'free' && doc.excludedCommands?.includes(cmd.command)) continue;
         
         // Check for any mirror override limit
         const override = doc.commandCreditsOverrides?.find((o: any) => o.command === cmd.command);
-        const limit = override ? override.dailyLimit : cmd.defaultDailyCredits;
+        const normalDaily = override ? override.dailyLimit : cmd.defaultDailyCredits;
+        const limit = getEffectiveCommandDailyLimit(userDoc, normalDaily);
 
         const usage = userDoc.commandUsage?.find((u: any) => u.command === cmd.command);
         const today = new Date().toISOString().split("T")[0];
@@ -1482,9 +1518,18 @@ export async function startMirrorBot(mirrorBotDoc: any, skipSetupWebhook = false
         return;
       }
 
+      // Paid / Premium command check
+      if (cmdDef.isPremium) {
+        const isPaidAllowed = (userDoc && (userDoc.isAdmin || userDoc.isPremium || isActiveSuperSubscriber(userDoc))) || (String(ctx.from?.id) === doc.ownerTelegramId && doc.plan !== 'free');
+        if (!isPaidAllowed) {
+          await ctx.reply(`💎 *Paid Command Locked*\n\nSorry, \`${userCommand}\` is available only to *Premium / Super Subscribers*!`, replyOptions);
+          return;
+        }
+      }
+
       // Private chat restriction on API commands for non-premiums
       if (!isGroup && cmdDef.isApi) {
-        const isAllowed = (userDoc && (userDoc.isAdmin || userDoc.isPremium)) || (String(ctx.from?.id) === doc.ownerTelegramId && doc.plan !== 'free');
+        const isAllowed = (userDoc && (userDoc.isAdmin || userDoc.isPremium || isActiveSuperSubscriber(userDoc))) || (String(ctx.from?.id) === doc.ownerTelegramId && doc.plan !== 'free');
         if (!isAllowed) {
           if (String(ctx.from?.id) === doc.ownerTelegramId && doc.plan === 'free') {
             await ctx.reply(
@@ -1731,9 +1776,10 @@ async function executeCommandCore(ctx: any, userCommand: string, param: string, 
   if (cmdDef.isCreditBased && !userDoc.isAdmin) {
     const today = new Date().toISOString().split("T")[0];
     
-    // Check custom daily limit in overrides
+    // Check custom daily limit in overrides & apply 10x Super Subscriber multiplier
     const override = mirrorBotDoc.commandCreditsOverrides?.find((o: any) => o.command === userCommand);
-    const limit = override ? override.dailyLimit : cmdDef.defaultDailyCredits;
+    const baseDaily = override ? override.dailyLimit : cmdDef.defaultDailyCredits;
+    const limit = getEffectiveCommandDailyLimit(userDoc, baseDaily);
 
     let usageIndex = userDoc.commandUsage?.findIndex((u: any) => u.command === userCommand);
     let usedToday = 0;

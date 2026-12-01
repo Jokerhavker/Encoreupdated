@@ -32,6 +32,8 @@ const UserSchema = new mongoose.Schema({
   isPremium: { type: Boolean, default: false }, // Paid user toggle (monthly)
   premiumExpiresAt: { type: Date }, // Subscription expiry date
   premiumTier: { type: String, default: null }, // Track subscribed tier ID (e.g. tier_gold)
+  isSuperSubscriber: { type: Boolean, default: false }, // Limited-time Super Subscription (10x credits + all features)
+  superSubExpiresAt: { type: Date }, // Super Subscription expiry date (3 months)
   hasStartedBot: { type: Boolean, default: false }, // Has interacted privately
   interactions: { type: Number, default: 0 },
   commandCredits: [{ // Admin overrides for specific commands
@@ -201,6 +203,21 @@ const DonationSchema = new mongoose.Schema({
   status: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },
 }, { timestamps: true });
 
+const SuperSubscriptionPurchaseSchema = new mongoose.Schema({
+  slotNumber: { type: Number, required: true, unique: true, min: 1, max: 3 },
+  telegramId: { type: String, required: true, unique: true },
+  username: { type: String },
+  firstName: { type: String },
+  amount: { type: Number, default: 999 },
+  paymentId: { type: String, required: true },
+  utr: { type: String },
+  txnId: { type: String },
+  payer: { type: String },
+  purchasedAt: { type: Date, default: Date.now },
+  expiresAt: { type: Date, required: true },
+  source: { type: String, default: 'bot' },
+}, { timestamps: true });
+
 export const Command = (mongoose.models.Command || mongoose.model('Command', CommandSchema, 'encore_commands')) as mongoose.Model<any>;
 export const BotUser = (mongoose.models.BotUser || mongoose.model('BotUser', UserSchema, 'encore_users')) as mongoose.Model<any>;
 export const BotGroup = (mongoose.models.BotGroup || mongoose.model('BotGroup', GroupSchema, 'encore_groups')) as mongoose.Model<any>;
@@ -214,6 +231,7 @@ export const MirrorBot = (mongoose.models.MirrorBot || mongoose.model('MirrorBot
 export const MirrorWallet = (mongoose.models.MirrorWallet || mongoose.model('MirrorWallet', MirrorWalletSchema, 'encore_mirror_wallets')) as mongoose.Model<any>;
 export const MirrorWithdrawalRequest = (mongoose.models.MirrorWithdrawalRequest || mongoose.model('MirrorWithdrawalRequest', MirrorWithdrawalRequestSchema, 'encore_mirror_withdrawal_requests')) as mongoose.Model<any>;
 export const Donation = (mongoose.models.Donation || mongoose.model('Donation', DonationSchema, 'encore_donations')) as mongoose.Model<any>;
+export const SuperSubscriptionPurchase = (mongoose.models.SuperSubscriptionPurchase || mongoose.model('SuperSubscriptionPurchase', SuperSubscriptionPurchaseSchema, 'encore_super_sub_purchases')) as mongoose.Model<any>;
 
 let cachedAppUrl: string | null = null;
 export function getCachedAppUrl(): string | null {

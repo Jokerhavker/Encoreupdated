@@ -11,6 +11,19 @@ import {
   Coupon,
   getCachedAppUrl,
 } from "./db.js";
+import {
+  SUPER_SUB_MAX_SLOTS,
+  SUPER_SUB_PRICE,
+  SUPER_SUB_UPI_ID,
+  SUPER_SUB_PRODUCT_ID,
+  getSuperSubStatus,
+  refreshSuperSubCache,
+  isActiveSuperSubscriber,
+  getEffectiveCommandDailyLimit,
+  buildSuperSubUpiQrUrl,
+  purchaseSuperSubscription,
+  appendSuperSubButtonToExtra,
+} from "./superSubService.js";
 
 // Helper to resolve active preview/prod domain dynamically
 export function getAppUrl(): string {
@@ -24,7 +37,7 @@ export function getAppUrl(): string {
 // Global map to track user purchase/checkout state
 const botShopStates = new Map<string, {
   state: 'awaiting_credit_qty' | 'awaiting_utr' | 'awaiting_coupon';
-  type: 'sub' | 'credits';
+  type: 'sub' | 'credits' | 'super_sub';
   productId: string; // tier ID or command name
   amount: number;
   creditsCount?: number;
@@ -322,6 +335,105 @@ async function showBotShopMenu(ctx: any) {
   }
 }
 
+// Limited-Time Super Subscription Offer & FamPay QR Checkout
+async function showSuperSubCheckout(ctx: any) {
+  const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  const botUsername = ctx.botInfo?.username || "bot";
+
+  if (isGroup) {
+    await ctx.reply(
+      `🔥 *LIMITED TIME OFFER — SUPER SUBSCRIPTION*\n\nPlease open PM with me to view slots and complete your ₹${SUPER_SUB_PRICE} checkout.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔥 Open Super Sub Checkout in PM", url: `https://t.me/${botUsername}?start=supersub` }]]
+        }
+      }
+    ).catch(() => {});
+    return;
+  }
+
+  const userId = String(ctx.from?.id || "");
+  if (!userId) return;
+
+  const status = await getSuperSubStatus();
+  if (status.isSoldOut) {
+    botShopStates.delete(userId);
+    await ctx.reply(
+      `🔥 *SUPER SUBSCRIPTION — SOLD OUT (3/3)*\n\nAll *${SUPER_SUB_MAX_SLOTS}/${SUPER_SUB_MAX_SLOTS}* limited-time slots have been claimed! Stay tuned for future offers.`,
+      {
+        parse_mode: "Markdown",
+        _skipSuperSubButton: true,
+        reply_markup: {
+          inline_keyboard: [[{ text: "🛍️ Browse Regular Shop", callback_data: "view_shop" }]]
+        }
+      } as any
+    ).catch(() => {});
+    return;
+  }
+
+  const existingUser = await BotUser.findOne({ telegramId: userId });
+  if (existingUser && isActiveSuperSubscriber(existingUser)) {
+    const expDate = existingUser.superSubExpiresAt || existingUser.premiumExpiresAt;
+    const expStr = expDate
+      ? new Date(expDate).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+      : "3 Months";
+    await ctx.reply(
+      `👑 *You Already Have Active Super Subscription!*\n\nYour Super Subscription is active until *${expStr}* with all locked features unlocked and *10× daily credits* on every command.`,
+      {
+        parse_mode: "Markdown",
+        _skipSuperSubButton: true,
+        reply_markup: {
+          inline_keyboard: [[{ text: "👤 View My Profile", callback_data: "view_profile" }]]
+        }
+      } as any
+    ).catch(() => {});
+    return;
+  }
+
+  botShopStates.set(userId, {
+    state: 'awaiting_utr',
+    type: 'super_sub',
+    productId: SUPER_SUB_PRODUCT_ID,
+    amount: SUPER_SUB_PRICE,
+  });
+
+  const { qrCodeUrl } = buildSuperSubUpiQrUrl();
+
+  const captionText =
+    `🔥 *LIMITED TIME OFFER — SUPER SUBSCRIPTION* 🔥\n\n` +
+    `⏳ *Availability:* Only *${status.remainingSlots} / ${SUPER_SUB_MAX_SLOTS}* slots remaining!\n` +
+    `💰 *Offer Price:* *₹${SUPER_SUB_PRICE}* (Valid for *3 Months*)\n\n` +
+    `✨ *Included Benefits:*\n` +
+    `🔓 *All Locked Features Unlocked* (Private Chat API commands, Paid commands, MAX Mass Search tier & VIP Shop discounts)\n` +
+    `⚡ *10× Daily Credits* on ALL commands (\`Normal Credits × 10\`) for 3 Months\n\n` +
+    `💳 *Pay via FamPay / UPI ID:* \`${SUPER_SUB_UPI_ID}\`\n` +
+    `Scan the QR code above and pay *₹${SUPER_SUB_PRICE}*.\n\n` +
+    `📩 *After paying, reply here with your 12-digit UTR OR FamPay Transaction ID to activate instantly:*`;
+
+  const markup = {
+    inline_keyboard: [
+      [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
+    ]
+  };
+
+  try {
+    await ctx.replyWithPhoto({ url: qrCodeUrl }, {
+      caption: captionText,
+      parse_mode: "Markdown",
+      _skipSuperSubButton: true,
+      reply_markup: markup,
+    } as any);
+  } catch (err: any) {
+    console.warn("SuperSub replyWithPhoto failed, sending text fallback:", err?.message);
+    await ctx.reply(captionText + `\n\n🖼️ [Payment QR Code](${qrCodeUrl})`, {
+      parse_mode: "Markdown",
+      _skipSuperSubButton: true,
+      reply_markup: markup,
+    } as any).catch(() => {});
+  }
+}
+
 // Bot Subscription Checkout QR and parameters builder
 async function generateSubCheckoutMessage(ctx: any, userId: string, matchedTier: any, amount: number, couponCode?: string) {
   botShopStates.set(userId, {
@@ -518,7 +630,9 @@ async function handleCreditsQtyInput(ctx: any, userId: string, text: string) {
     const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
     const shopSettings = shopSettingsSetting?.value || {};
 
-    if (user.premiumTier) {
+    if (isActiveSuperSubscriber(user)) {
+      discountPercent = Math.max(shopSettings.premiumDiscountPercent || 0, 25);
+    } else if (user.premiumTier) {
       const matchedTier = subscriptionTiers.find((t: any) => t.id === user.premiumTier);
       discountPercent = matchedTier ? (matchedTier.discountPercent ?? (shopSettings.premiumDiscountPercent || 0)) : (shopSettings.premiumDiscountPercent || 0);
     } else {
@@ -588,6 +702,82 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
   const paymentId = text.trim();
   const amount = stateData.amount;
   const productId = stateData.productId;
+
+  if (stateData.type === 'super_sub') {
+    const waitMsg = await ctx.reply("🔍 *Verifying FamPay payment transaction...* Please wait up to 15 seconds...", {
+      parse_mode: "Markdown",
+      _skipSuperSubButton: true,
+    } as any);
+
+    try {
+      const result = await purchaseSuperSubscription({
+        telegramId: userId,
+        username: ctx.from?.username,
+        firstName: ctx.from?.first_name,
+        paymentId,
+        source: 'bot',
+      });
+
+      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+
+      if (!result.ok) {
+        if (result.code === 'SOLD_OUT' || result.code === 'ALREADY_OWNED') {
+          botShopStates.delete(userId);
+          await ctx.reply(`⚠️ *Super Subscription Notice*\n\n${result.error}`, {
+            parse_mode: "Markdown",
+            _skipSuperSubButton: true,
+            reply_markup: { inline_keyboard: [[{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]] }
+          } as any);
+          return;
+        }
+
+        await ctx.reply(
+          `⚠️ *Verification Unsuccessful*\n\n${result.error}\n\nMake sure:\n- You paid exact *₹${SUPER_SUB_PRICE}* to \`${SUPER_SUB_UPI_ID}\`\n- You sent either the *12-digit UTR* or the *FamPay Transaction ID*\n\nPlease reply with the correct ID, or cancel checkout:`,
+          {
+            parse_mode: "Markdown",
+            _skipSuperSubButton: true,
+            reply_markup: { inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]] }
+          } as any
+        );
+        return;
+      }
+
+      botShopStates.delete(userId);
+      const expiryStr = result.expiresAt
+        ? new Date(result.expiresAt).toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric' })
+        : "3 Months";
+
+      await ctx.reply(
+        `🎉 *SUPER SUBSCRIPTION ACTIVATED!* 🎉\n\n` +
+        `🏆 *Claimed Slot:* #${result.slotNumber} / ${SUPER_SUB_MAX_SLOTS}\n` +
+        `💰 *Paid Amount:* ₹${SUPER_SUB_PRICE}\n` +
+        `🆔 *Txn ID:* \`${result.txnId}\`\n` +
+        `💳 *UTR:* \`${result.utr}\`\n` +
+        `⏳ *Valid Until:* *${expiryStr}* (3 Months)\n\n` +
+        `✨ *Unlocked For You:*\n` +
+        `🔓 All locked features unlocked across the bot & webapps\n` +
+        `⚡ *10× Daily Credits* active on every single command!`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "👤 View Updated Profile", callback_data: "view_profile" }],
+              [{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]
+            ]
+          }
+        }
+      );
+      return;
+    } catch (err: any) {
+      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
+      await ctx.reply(`❌ *FamPay Verification Error*\n\n${err?.message || 'Error checking payment.'}\n\nPlease retry sending your UTR / FamPay Transaction ID or cancel:`, {
+        parse_mode: "Markdown",
+        _skipSuperSubButton: true,
+        reply_markup: { inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]] }
+      } as any);
+      return;
+    }
+  }
 
   const waitMsg = await ctx.reply("🔍 *Verifying payment transaction...* Please wait up to 10 seconds...", { parse_mode: "Markdown" });
 
@@ -843,6 +1033,8 @@ export async function setupWebhook(url: string) {
 
 export async function initializeBot() {
   if (!bot) return;
+
+  await refreshSuperSubCache().catch(() => {});
 
   const rawAppUrl =
     process.env.APP_URL || process.env.VERCEL_PROJECT_PRODUCTION_URL;
@@ -1189,17 +1381,22 @@ export async function initializeBot() {
     }
   }
 
-  // Intercept ctx.reply and ctx.replyWithDocument to handle missing message to reply to
+  // Intercept ctx.reply, ctx.replyWithDocument, ctx.replyWithPhoto, and ctx.editMessageText
+  // to handle missing replied message AND append CHECKOUT SUPER SUBSCRIPTION CTA until 3/3 sold out
   bot.use(async (ctx, next) => {
+    const isGroupChat = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+    const botUsername = ctx.botInfo?.username;
+
     const originalReply = ctx.reply;
     if (originalReply) {
       ctx.reply = async function (this: any, text: any, extra: any) {
+        const enrichedExtra = appendSuperSubButtonToExtra(extra, isGroupChat, botUsername);
         try {
-          return await originalReply.call(this, text, extra);
+          return await originalReply.call(this, text, enrichedExtra);
         } catch (err: any) {
           if (err.message && err.message.includes("message to be replied not found")) {
             console.warn("[Telegraf Reply Interceptor] message to be replied not found, retrying without reply parameters...");
-            const cleanExtra = { ...extra };
+            const cleanExtra = { ...enrichedExtra };
             delete cleanExtra.reply_parameters;
             delete cleanExtra.reply_to_message_id;
             return await originalReply.call(this, text, cleanExtra);
@@ -1211,18 +1408,33 @@ export async function initializeBot() {
     const originalReplyWithDocument = ctx.replyWithDocument;
     if (originalReplyWithDocument) {
       ctx.replyWithDocument = async function (this: any, doc: any, extra: any) {
+        const enrichedExtra = appendSuperSubButtonToExtra(extra, isGroupChat, botUsername);
         try {
-          return await originalReplyWithDocument.call(this, doc, extra);
+          return await originalReplyWithDocument.call(this, doc, enrichedExtra);
         } catch (err: any) {
           if (err.message && err.message.includes("message to be replied not found")) {
             console.warn("[Telegraf ReplyWithDocument Interceptor] message to be replied not found, retrying without reply parameters...");
-            const cleanExtra = { ...extra };
+            const cleanExtra = { ...enrichedExtra };
             delete cleanExtra.reply_parameters;
             delete cleanExtra.reply_to_message_id;
             return await originalReplyWithDocument.call(this, doc, cleanExtra);
           }
           throw err;
         }
+      };
+    }
+    const originalReplyWithPhoto = ctx.replyWithPhoto;
+    if (originalReplyWithPhoto) {
+      ctx.replyWithPhoto = async function (this: any, photo: any, extra: any) {
+        const enrichedExtra = appendSuperSubButtonToExtra(extra, isGroupChat, botUsername);
+        return await originalReplyWithPhoto.call(this, photo, enrichedExtra);
+      };
+    }
+    const originalEditMessageText = ctx.editMessageText;
+    if (originalEditMessageText) {
+      ctx.editMessageText = async function (this: any, text: any, extra: any) {
+        const enrichedExtra = appendSuperSubButtonToExtra(extra, isGroupChat, botUsername);
+        return await originalEditMessageText.call(this, text, enrichedExtra);
       };
     }
     return next();
@@ -1581,8 +1793,9 @@ export async function initializeBot() {
         ? "Unlimited"
         : `${grpUsed}/${grpLimit} used`;
 
-      let activeTierName = "Premium";
-      if (userDoc.premiumTier) {
+      const superSubActive = isActiveSuperSubscriber(userDoc);
+      let activeTierName = superSubActive ? "Super Subscription (10x Credits)" : "Premium";
+      if (!superSubActive && userDoc.premiumTier) {
         try {
           const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
           if (tiersSetting && Array.isArray(tiersSetting.value)) {
@@ -1594,13 +1807,13 @@ export async function initializeBot() {
 
       let profileText = `👤 *Your Profile*\n\n`;
       profileText += `🔑 *Telegram ID:* \`${userId}\`\n`;
-      profileText += `👑 *Role:* ${userDoc.isAdmin ? "Admin" : userDoc.isPremium ? `Premium (${activeTierName})` : "Free User"}\n`;
-      if (userDoc.isPremium) {
-        const expiryDate = userDoc.premiumExpiresAt ? new Date(userDoc.premiumExpiresAt) : null;
+      profileText += `👑 *Role:* ${userDoc.isAdmin ? "Admin" : superSubActive ? "🔥 Super Subscriber (10x Credits)" : userDoc.isPremium ? `Premium (${activeTierName})` : "Free User"}\n`;
+      if (userDoc.isPremium || superSubActive) {
+        const expiryDate = (userDoc.superSubExpiresAt || userDoc.premiumExpiresAt) ? new Date(userDoc.superSubExpiresAt || userDoc.premiumExpiresAt) : null;
         const expiryStr = expiryDate 
           ? expiryDate.toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
           : "Unlimited";
-        profileText += `⏳ *Premium Expiry:* \`${expiryStr}\`\n`;
+        profileText += `⏳ *Subscription Expiry:* \`${expiryStr}\`\n`;
       }
       profileText += `💰 *ENC Coins:* ${userDoc.encCoins || 0}\n\n`;
 
@@ -1609,7 +1822,7 @@ export async function initializeBot() {
 
       const creditCmds = await Command.find({ isCreditBased: true });
       if (creditCmds.length > 0) {
-        profileText += `⚡️ *Command Credits*\n`;
+        profileText += `⚡️ *Command Credits${superSubActive ? " (10× Super Multiplier Active)" : ""}*\n`;
         for (const cmd of creditCmds) {
           let override = userDoc.commandCredits?.find(
             (c: any) => c.command === cmd.command,
@@ -1619,7 +1832,7 @@ export async function initializeBot() {
           );
           let usedToday =
             usage && usage.lastResetDate === today ? usage.used : 0;
-          let limit = override ? override.dailyLimit : cmd.defaultDailyCredits;
+          let limit = getEffectiveCommandDailyLimit(userDoc, cmd.defaultDailyCredits, override?.dailyLimit);
           let isUnlimited = override ? override.isUnlimited : false;
           let cmdStat = isUnlimited ? "Unlimited" : `${usedToday}/${limit}`;
 
@@ -1843,6 +2056,24 @@ export async function initializeBot() {
   });
 
   bot.action("view_shop", showBotShopMenu);
+
+  bot.action("checkout_super_sub", async (ctx) => {
+    try {
+      const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+      const botUsername = ctx.botInfo?.username || "bot";
+      if (isGroup) {
+        await ctx.answerCbQuery("Opening Super Subscription checkout in PM...", {
+          url: `https://t.me/${botUsername}?start=supersub`,
+        } as any).catch(() => {});
+        return;
+      }
+      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
+      await showSuperSubCheckout(ctx);
+    } catch (err) {
+      console.error("checkout_super_sub action error:", err);
+      if (ctx.callbackQuery) await ctx.answerCbQuery("Error opening Super Subscription checkout").catch(() => ({}));
+    }
+  });
 
   bot.action("shop_sub_tier_menu", async (ctx) => {
     try {
@@ -3370,6 +3601,10 @@ export async function initializeBot() {
         const isGroup =
           ctx.chat.type === "group" || ctx.chat.type === "supergroup";
         if (!isGroup) {
+          if (param && param.startsWith("supersub")) {
+            return showSuperSubCheckout(ctx);
+          }
+
           if (param && param.startsWith("earn")) {
             const appUrl = getAppUrl();
             const earnUrl = `${appUrl}/rewards?userid=${ctx.from?.id || ""}`;
@@ -3515,6 +3750,10 @@ export async function initializeBot() {
 
       if (userCommand === "/shop") {
         return showBotShopMenu(ctx);
+      }
+
+      if (userCommand === "/supersub") {
+        return showSuperSubCheckout(ctx);
       }
 
       if (userCommand === "/profile") {
@@ -3915,12 +4154,14 @@ export async function initializeBot() {
           console.log(`[Bot Text Handler] Found User profile: @${userDoc.username || ''} (${userDoc.telegramId}) | Admin: ${userDoc.isAdmin} | Premium: ${userDoc.isPremium} | Coins: ${userDoc.encCoins}`);
           
           // Self-healing subscription expiry check
-          if (userDoc.isPremium && userDoc.premiumExpiresAt) {
-            const hasExpired = new Date(userDoc.premiumExpiresAt).getTime() < Date.now();
-            if (hasExpired) {
+          if ((userDoc.isPremium || userDoc.isSuperSubscriber) && (userDoc.superSubExpiresAt || userDoc.premiumExpiresAt)) {
+            const expTime = new Date(userDoc.superSubExpiresAt || userDoc.premiumExpiresAt).getTime();
+            if (expTime < Date.now()) {
               userDoc.isPremium = false;
+              userDoc.isSuperSubscriber = false;
+              userDoc.premiumTier = null;
               await userDoc.save();
-              console.log(`[Bot Text Handler] Premium subscription expired for user ID ${userDoc.telegramId}`);
+              console.log(`[Bot Text Handler] Subscription expired for user ID ${userDoc.telegramId}`);
             }
           }
         } else {
@@ -3959,9 +4200,36 @@ export async function initializeBot() {
           return;
         }
 
+        // Requirement 2: Paid / Premium-only commands unlocked for Premium / Super Subscribers & Admins
+        if (cmdDef.isPremium) {
+          const isAllowedPaid = userDoc && (userDoc.isAdmin || userDoc.isPremium || isActiveSuperSubscriber(userDoc));
+          if (!isAllowedPaid) {
+            const appUrl = getAppUrl();
+            const shopUrl = `${appUrl}/shop?userid=${ctx.from?.id || ""}`;
+            await ctx.reply(
+              `💎 *Paid Command Locked*\n\nSorry ${userMention}, \`${userCommand}\` is a locked feature available only to *Premium / Super Subscribers* and *Admins*!`,
+              {
+                ...replyOptions,
+                reply_markup: {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: "👑 Upgrade in Shop",
+                        web_app: { url: shopUrl },
+                        style: "success",
+                      } as any,
+                    ],
+                  ],
+                },
+              },
+            );
+            return;
+          }
+        }
+
         // Requirement 3: API commands in private chat are restricted to Premium and Admin.
         if (!isGroup && cmdDef.isApi) {
-          const isAllowed = userDoc && (userDoc.isAdmin || userDoc.isPremium);
+          const isAllowed = userDoc && (userDoc.isAdmin || userDoc.isPremium || isActiveSuperSubscriber(userDoc));
           if (!isAllowed) {
             console.log(`[Bot Text Handler] Logic block rejection (Requirement 3): Non-premium user ID ${ctx.from?.id} requested API command "${userCommand}" in private chat.`);
             
@@ -4011,12 +4279,14 @@ export async function initializeBot() {
 
           let usedToday =
             usage && usage.lastResetDate === today ? usage.used : 0;
-          let limit = override
-            ? override.dailyLimit
-            : cmdDef.defaultDailyCredits;
+          let limit = getEffectiveCommandDailyLimit(
+            userDoc,
+            cmdDef.defaultDailyCredits,
+            override?.dailyLimit,
+          );
 
-          let isUserPremium = userDoc?.isPremium;
-          if (isUserPremium && userDoc.premiumExpiresAt && new Date(userDoc.premiumExpiresAt).getTime() < Date.now()) {
+          let isUserPremium = userDoc?.isPremium || isActiveSuperSubscriber(userDoc);
+          if (isUserPremium && (userDoc.superSubExpiresAt || userDoc.premiumExpiresAt) && new Date(userDoc.superSubExpiresAt || userDoc.premiumExpiresAt).getTime() < Date.now()) {
             isUserPremium = false;
           }
 

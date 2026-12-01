@@ -26,6 +26,7 @@ export function Shop() {
   const [commands, setCommands] = useState<any[]>([]);
   const [shopSettings, setShopSettings] = useState<any>({ premiumMonthlyPrice: 80, premiumDailyBonus: 15, premiumDiscountPercent: 10 });
   const [subscriptionTiers, setSubscriptionTiers] = useState<any[]>([]);
+  const [superSubStatus, setSuperSubStatus] = useState<any>(null);
   const [loadingTiers, setLoadingTiers] = useState(true);
   const [activeTab, setActiveTab] = useState<'buy' | 'history'>('buy');
   
@@ -104,6 +105,11 @@ export function Shop() {
       })
       .catch(err => console.error("Error loading subscription tiers", err))
       .finally(() => setLoadingTiers(false));
+
+    // Load limited-time Super Subscription availability
+    axios.get('/api/super-sub/status')
+      .then(res => setSuperSubStatus(res.data))
+      .catch(() => {});
   }, [searchParams]);
 
   // Fetch and update user profiles
@@ -265,6 +271,23 @@ export function Shop() {
     setPaymentSuccess(null);
 
     try {
+      if (checkoutItem.id === 'super_subscription') {
+        const res = await axios.post('/api/super-sub/verify', {
+          telegramId: userId,
+          paymentId: paymentId.trim(),
+        });
+        if (res.data?.success) {
+          setPaymentSuccess(res.data.message || 'Super Subscription activated for 3 months with 10x daily credits!');
+          fetchUser();
+          axios.get('/api/super-sub/status').then(r => setSuperSubStatus(r.data)).catch(() => {});
+          setPaymentId('');
+          setTimeout(() => {
+            handleCloseCheckout();
+          }, 4000);
+        }
+        return;
+      }
+
       const botRef = searchParams.get('botRef') || undefined;
       const res = await axios.post('/api/shop/verify-payment', {
         telegramId: userId,
@@ -295,10 +318,14 @@ export function Shop() {
   };
 
   // Generate standard UPI Payment URL
+  const isSuperSubCheckout = checkoutItem?.id === 'super_subscription';
+  const activeUpiHandle = isSuperSubCheckout ? (superSubStatus?.upiId || 'send2ayush@fam') : 'ionfwarush@slc';
+
   const getUpiUrl = () => {
     if (!checkoutItem) return '';
     const cleanName = checkoutItem.name.replace(/[^a-zA-Z0-9]/g, ' ');
-    return `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Shop&am=${checkoutItem.price}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
+    const merchantName = isSuperSubCheckout ? 'ENCORE_XOSINT_SuperSub' : 'ENCORE_XOSINT_Shop';
+    return `upi://pay?pa=${activeUpiHandle}&pn=${merchantName}&am=${checkoutItem.price}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
   };
 
   // QR Server generation URL
@@ -310,6 +337,9 @@ export function Shop() {
 
   const isPremiumActive = user?.isPremium;
   const userActiveDiscount = (() => {
+    if (user?.isSuperSubscriber || user?.premiumTier === 'super_subscription') {
+      return Math.max(shopSettings.premiumDiscountPercent || 0, 25);
+    }
     if (user?.premiumTier) {
       const matchedTier = subscriptionTiers.find((t: any) => t.id === user.premiumTier);
       if (matchedTier) return matchedTier.discountPercent ?? (shopSettings.premiumDiscountPercent || 0);
@@ -418,6 +448,40 @@ export function Shop() {
         {/* Tab contents */}
         {activeTab === 'buy' && (
           <div className="space-y-6" id="buy_tab_content">
+            {/* Limited-Time Super Subscription Offer (First 3 Buyers Only) */}
+            {superSubStatus?.available && (
+              <div className="rounded-2xl p-5 border border-amber-500/40 bg-slate-900 text-white space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                      Limited Time Offer — {superSubStatus.remainingSlots}/{superSubStatus.maxSlots} Slots Left
+                    </p>
+                    <h3 className="text-base font-bold mt-1">Super Subscription (3 Months)</h3>
+                  </div>
+                  <div className="text-right tabular-nums">
+                    <span className="text-xl font-bold text-amber-400">₹{superSubStatus.price || 999}</span>
+                    <span className="block text-[10px] text-slate-400">90 Days</span>
+                  </div>
+                </div>
+                <ul className="text-xs text-slate-300 space-y-1">
+                  <li>• Unlocks all features locked for normal users (Private API, Paid Commands & MAX Mass Search)</li>
+                  <li>• 10× Daily Credits on all commands compared to normal users</li>
+                </ul>
+                <button
+                  onClick={() =>
+                    handleOpenCheckout(
+                      'super_subscription',
+                      'Super Subscription (3 Months — 10x Credits)',
+                      superSubStatus.price || 999
+                    )
+                  }
+                  className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs tracking-wide transition-colors cursor-pointer"
+                >
+                  CHECKOUT SUPER SUBSCRIPTION
+                </button>
+              </div>
+            )}
+
             {/* 1. Subscription Segment */}
             {loadingTiers ? (
               <div className="space-y-4" id="subscription_tiers_segment_loading">
@@ -745,8 +809,8 @@ export function Shop() {
               )}
             </div>
 
-            {/* Promo Coupon Module (Membership subscriptions only) */}
-            {!checkoutItem.creditsCount && !paymentSuccess && (
+            {/* Promo Coupon Module (Regular subscriptions only — Super Subscription is fixed ₹999) */}
+            {!checkoutItem.creditsCount && !isSuperSubCheckout && !paymentSuccess && (
               <div className="bg-amber-50/50 dark:bg-amber-950/15 border border-amber-200/50 dark:border-amber-900/30 p-3.5 rounded-xl mb-4 space-y-2 text-xs text-left" id="subscription_checkout_coupon_box">
                 <span className="text-amber-800 dark:text-amber-300 font-extrabold text-[10px] uppercase tracking-wider block">
                   🎟️ Have a Subscription Coupon Code?
@@ -806,11 +870,11 @@ export function Shop() {
                   />
                   
                   <div className="mt-3 flex items-center justify-center gap-2 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-100 dark:border-indigo-900/40 px-3 py-1.5 rounded-lg text-xs font-mono font-bold text-indigo-700 dark:text-indigo-300">
-                    <span>ionfwarush@slc</span>
+                    <span>{activeUpiHandle}</span>
                     <button 
                       onClick={() => {
-                        navigator.clipboard.writeText('ionfwarush@slc');
-                        alert('UPI Handle copied: ionfwarush@slc');
+                        navigator.clipboard.writeText(activeUpiHandle);
+                        alert(`UPI Handle copied: ${activeUpiHandle}`);
                       }}
                       className="text-indigo-500 hover:text-indigo-700 p-0.5 rounded cursor-pointer"
                       title="Copy UPI Address"
@@ -818,19 +882,21 @@ export function Shop() {
                       <Copy className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <p className="text-[10px] text-slate-400 mt-1">Scan QR or copy Slice UPI handle to complete payment</p>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    {isSuperSubCheckout ? 'Scan QR or copy FamPay UPI handle to complete payment' : 'Scan QR or copy Slice UPI handle to complete payment'}
+                  </p>
                 </div>
 
                 {/* UTR Input Form */}
                 <div className="space-y-2">
                   <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 text-left">
-                    Enter 12-Digit Transaction UTR / Ref ID:
+                    {isSuperSubCheckout ? 'Enter 12-Digit UTR or FamPay Transaction ID:' : 'Enter 12-Digit Transaction UTR / Ref ID:'}
                   </label>
                   <input 
                     type="text"
                     value={paymentId}
                     onChange={(e) => setPaymentId(e.target.value)}
-                    placeholder="e.g. 627546785553"
+                    placeholder={isSuperSubCheckout ? 'UTR or FamPay Transaction ID' : 'e.g. 627546785553'}
                     className="w-full bg-white dark:bg-gray-800 border border-slate-200 dark:border-gray-700 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                   />
                   {paymentError && (
@@ -848,7 +914,7 @@ export function Shop() {
                   {paymentLoading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Verifying via Slice Gateway...</span>
+                      <span>{isSuperSubCheckout ? 'Verifying via FamPay Gateway...' : 'Verifying via Slice Gateway...'}</span>
                     </>
                   ) : (
                     <span>VERIFY PAYMENT NOW</span>
