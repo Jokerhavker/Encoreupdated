@@ -459,7 +459,7 @@ export function Shop() {
       return;
     }
     if (!depositUtr.trim()) {
-      setDepositError('Enter your 12-digit Slice UPI UTR / Transaction ID.');
+      setDepositError('Enter your UTR or FamPay Transaction ID.');
       return;
     }
 
@@ -485,7 +485,7 @@ export function Shop() {
     } catch (err: any) {
       setDepositError(
         err.response?.data?.error ||
-          'Deposit could not be verified yet. Please wait 2–3 seconds and double check your UTR.'
+          'Deposit could not be verified yet. Please wait 2–3 seconds and double check your UTR or FamPay Transaction ID.'
       );
     } finally {
       setDepositLoading(false);
@@ -493,7 +493,8 @@ export function Shop() {
   };
 
   const parsedDepositAmount = Math.max(1, Number(depositAmount) || 0);
-  const depositUpiUrl = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Wallet&am=${parsedDepositAmount}&cu=INR&tn=${encodeURIComponent(
+  const depositUpiHandle = superSubStatus?.upiId || 'send2ayush@fam';
+  const depositUpiUrl = `upi://pay?pa=${depositUpiHandle}&pn=ENCORE_XOSINT_Wallet&am=${parsedDepositAmount}&cu=INR&tn=${encodeURIComponent(
     `Wallet Topup ${userId}`
   )}`;
   const depositQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
@@ -1019,7 +1020,7 @@ export function Shop() {
                 </button>
               </div>
 
-              {/* Add Money via Slice UPI */}
+              {/* Add Money via FamPay UPI */}
               <form
                 onSubmit={handleWalletDeposit}
                 className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5"
@@ -1027,7 +1028,7 @@ export function Shop() {
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">Top Up INR Balance</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Pay via Slice UPI and enter your 12-digit UTR to credit your wallet immediately.
+                    Pay via FamPay UPI and enter your UTR or FamPay Transaction ID to credit your wallet immediately.
                   </p>
                 </div>
 
@@ -1078,17 +1079,17 @@ export function Shop() {
                   />
                 </div>
 
-                {/* Dynamic Slice UPI QR */}
+                {/* Dynamic FamPay UPI QR */}
                 <div className="bg-slate-50 rounded-xl border border-slate-200 p-4 flex flex-col sm:flex-row items-center gap-4">
                   <img
                     src={depositQrUrl}
-                    alt="Slice UPI Deposit QR"
+                    alt="FamPay UPI Deposit QR"
                     className="w-36 h-36 rounded-xl bg-white p-1.5 border border-slate-200 shrink-0"
                   />
                   <div className="space-y-2.5 text-center sm:text-left min-w-0 flex-1">
                     <div>
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                        Pay Exact Amount to Slice UPI
+                        Pay Exact Amount to FamPay UPI
                       </p>
                       <p className="text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                         ₹{parsedDepositAmount}
@@ -1097,11 +1098,11 @@ export function Shop() {
 
                     <div className="flex items-center justify-center sm:justify-start gap-2">
                       <code className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-mono font-semibold text-slate-800">
-                        ionfwarush@slc
+                        {depositUpiHandle}
                       </code>
                       <button
                         type="button"
-                        onClick={() => handleCopyText('ionfwarush@slc', 'wallet-upi')}
+                        onClick={() => handleCopyText(depositUpiHandle, 'wallet-upi')}
                         className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1 cursor-pointer"
                       >
                         {copiedUpi === 'wallet-upi' ? (
@@ -1128,16 +1129,16 @@ export function Shop() {
                   </div>
                 </div>
 
-                {/* UTR Input */}
+                {/* UTR / FamPay Transaction ID Input */}
                 <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-slate-700">
-                    12-Digit UTR / Transaction Reference ID
+                    UTR or FamPay Transaction ID
                   </label>
                   <input
                     type="text"
                     value={depositUtr}
                     onChange={(e) => setDepositUtr(e.target.value)}
-                    placeholder="e.g. 627546785553"
+                    placeholder="Enter 12-digit UTR or FamPay Txn ID"
                     className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                   />
                 </div>
@@ -1150,7 +1151,7 @@ export function Shop() {
                   {depositLoading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Verifying with Slice Gateway...</span>
+                      <span>Verifying with FamPay Gateway...</span>
                     </>
                   ) : (
                     <span>Verify &amp; Add ₹{parsedDepositAmount} to Balance</span>

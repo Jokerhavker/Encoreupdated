@@ -16,6 +16,7 @@ import {
   getSuperSubStatus,
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
+  verifyLegacyFamPayPayment,
   purchaseSuperSubscription,
   purchaseSuperSubscriptionWithBalance,
 } from './superSubService.js';
@@ -4106,7 +4107,7 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
 
     const cleanPaymentId = String(paymentId).trim();
     if (!cleanPaymentId) {
-      return res.status(400).json({ error: 'Valid 12-digit UTR / Transaction ID is required.' });
+      return res.status(400).json({ error: 'Valid UTR or FamPay Transaction ID is required.' });
     }
 
     // 1. Double-spend check on raw input
@@ -4115,37 +4116,18 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
       return res.status(400).json({ error: 'This transaction/UTR ID has already been verified and used.' });
     }
 
-    // 2. Verify with Slice Gateway API (allow up to 15s for 1-2s latency)
-    let foundTxn: any = null;
-    try {
-      const sliceRes = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
-      const data = sliceRes.data;
-      if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-        const txn = data.transaction;
-        const txnAmount = Number(txn.amount);
-        if (Number.isFinite(txnAmount) && Math.abs(txnAmount - parsedAmount) < 1.0) {
-          foundTxn = {
-            utr: String(txn.utr || txn.txnId || cleanPaymentId).trim(),
-            txn_id: String(txn.txnId || txn.utr || cleanPaymentId).trim(),
-            amount: Math.round(txnAmount * 100) / 100,
-            payer: String(txn.payer || '').trim(),
-          };
-        }
-      }
-    } catch (apiErr: any) {
-      console.error("[Wallet Deposit Slice Verification Error]", apiErr?.message || apiErr);
-      return res.status(502).json({ error: 'Slice payment gateway network error. Please try again in a few seconds.' });
-    }
+    // 2. Verify with FamPay Gateway API (?utr= and ?id=, allow up to 15s timeout)
+    const foundTxn = await verifyLegacyFamPayPayment(cleanPaymentId, parsedAmount);
 
     if (!foundTxn) {
       return res.status(404).json({
-        error: `Transaction not found on Slice Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ionfwarush@slc and entered the exact UTR.`
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ${SUPER_SUB_UPI_ID} and entered a valid UTR or FamPay Transaction ID.`
       });
     }
 
     const finalUtr = foundTxn.utr || cleanPaymentId;
     const finalTxnId = foundTxn.txn_id || cleanPaymentId;
-    const creditAmount = foundTxn.amount;
+    const creditAmount = Math.round(Number(foundTxn.amount || parsedAmount) * 100) / 100;
 
     // 3. Double-spend check on resolved identifiers
     const [dupUtr, dupTxn] = await Promise.all([
@@ -4203,7 +4185,7 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
             type: 'deposit',
             amount: creditAmount,
             balanceAfter: newBalance,
-            description: `Added INR to Balance via Slice UPI`,
+            description: `Added INR to Balance via FamPay UPI`,
             referenceId: finalUtr,
             status: 'Success',
             date: new Date(),
@@ -4221,7 +4203,7 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
           `💰 *Wallet Balance Added!* 💰\n\n` +
           `➕ *Deposited:* ₹${creditAmount.toFixed(2)}\n` +
           `💳 *Updated Balance:* ₹${newBalance.toFixed(2)}\n` +
-          `🆔 *UTR:* \`${finalUtr}\`\n\n` +
+          `🆔 *UTR / Txn ID:* \`${finalUtr}\`\n\n` +
           `You can now use your Balance to buy Shop items instantly or donate to support us!`,
           { parse_mode: 'Markdown' }
         );
