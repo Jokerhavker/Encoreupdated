@@ -48,6 +48,16 @@ const UserSchema = new mongoose.Schema({
   }],
   commonCredits: { type: Map, of: Number, default: {} },
   encCoins: { type: Number, default: 0 },
+  inrBalance: { type: Number, default: 0, min: 0 },
+  walletHistory: [{
+    type: { type: String, enum: ['deposit', 'purchase', 'donation', 'refund', 'admin_adjust'] },
+    amount: { type: Number },
+    balanceAfter: { type: Number },
+    description: { type: String },
+    referenceId: { type: String },
+    status: { type: String, default: 'Success' },
+    date: { type: Date, default: Date.now }
+  }],
   groupCreditsLimit: { type: Number },
   isGroupUnlimited: { type: Boolean, default: false },
   groupCreditsUsed: { type: Number, default: 0 },
@@ -196,8 +206,8 @@ const MirrorWithdrawalRequestSchema = new mongoose.Schema({
 
 const DonationSchema = new mongoose.Schema({
   name: { type: String, required: true },
-  amount: { type: Number, required: true }, // value in the native unit (INR for upi, USD for crypto)
-  method: { type: String, enum: ['upi', 'crypto'], required: true },
+  amount: { type: Number, required: true }, // value in the native unit (INR for upi/balance, USD for crypto)
+  method: { type: String, enum: ['upi', 'crypto', 'balance'], required: true },
   utr: { type: String }, // Transaction ID / UTR / Hash
   cryptoCurrency: { type: String }, // e.g. USDT (TRC-20)
   status: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },

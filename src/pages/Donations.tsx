@@ -17,7 +17,7 @@ export function Donations() {
   const [sendingMsg, setSendingMsg] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [filter, setFilter] = useState<'all' | 'upi' | 'crypto' | 'pending' | 'approved'>('all');
+  const [filter, setFilter] = useState<'all' | 'upi' | 'balance' | 'crypto' | 'pending' | 'approved'>('all');
 
   useEffect(() => {
     fetchData();
@@ -113,7 +113,7 @@ export function Donations() {
 
   // Compute Stats
   const upiTotalInr = donations
-    .filter(d => d.method === 'upi' && d.status === 'Approved')
+    .filter(d => (d.method === 'upi' || d.method === 'balance') && d.status === 'Approved')
     .reduce((sum, d) => sum + (d.amount || 0), 0);
 
   const cryptoTotalUsd = donations
@@ -125,6 +125,7 @@ export function Donations() {
   const filteredDonations = donations.filter(d => {
     if (filter === 'all') return true;
     if (filter === 'upi') return d.method === 'upi';
+    if (filter === 'balance') return d.method === 'balance';
     if (filter === 'crypto') return d.method === 'crypto';
     if (filter === 'pending') return d.status === 'Pending';
     if (filter === 'approved') return d.status === 'Approved';
@@ -280,7 +281,7 @@ export function Donations() {
             </h3>
             
             <div className="flex gap-1 overflow-x-auto">
-              {(['all', 'upi', 'crypto', 'pending', 'approved'] as const).map(tab => (
+              {(['all', 'upi', 'balance', 'crypto', 'pending', 'approved'] as const).map(tab => (
                 <button
                   key={tab}
                   onClick={() => setFilter(tab)}
@@ -325,6 +326,8 @@ export function Donations() {
                         <div className="text-[10px] text-gray-400 flex items-center gap-1 mt-0.5">
                           {d.method === 'upi' ? (
                             <span className="bg-blue-50 text-blue-600 px-1.5 py-0.2 rounded uppercase font-bold text-[8px] tracking-wide">UPI</span>
+                          ) : d.method === 'balance' ? (
+                            <span className="bg-purple-50 text-purple-700 px-1.5 py-0.2 rounded uppercase font-bold text-[8px] tracking-wide">Balance</span>
                           ) : (
                             <span className="bg-emerald-50 text-emerald-600 px-1.5 py-0.2 rounded uppercase font-bold text-[8px] tracking-wide">Crypto ({d.cryptoCurrency})</span>
                           )}

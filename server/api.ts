@@ -17,6 +17,7 @@ import {
   isActiveSuperSubscriber,
   getEffectiveCommandDailyLimit,
   purchaseSuperSubscription,
+  purchaseSuperSubscriptionWithBalance,
 } from './superSubService.js';
 import { 
   startMirrorBot, 
@@ -1995,7 +1996,7 @@ apiRouter.get('/api/bot-maintenance-status', async (req, res) => {
 });
 
 // Donation Endpoints
-apiRouter.get('/api/donations/config', requireAnyAuth, async (req, res) => {
+apiRouter.get('/api/donations/config', async (req, res) => {
   try {
     const configSetting = await Setting.findOne({ key: 'donationSystemConfig' });
     const defaultConfig = {
@@ -4083,5 +4084,562 @@ apiRouter.post('/api/admin/super-subscription/remind', requireAdminAuth, async (
     res.status(500).json({ error: err.message });
   }
 });
+
+// ==========================================
+// INR WALLET DEPOSIT, BALANCE CHECKOUT & DONATION ENDPOINTS
+// ==========================================
+
+apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => {
+  try {
+    const { telegramId, amount, paymentId } = req.body;
+    if (!telegramId || !paymentId || amount === undefined) {
+      return res.status(400).json({ error: 'Telegram ID, amount, and UTR/Transaction ID are required.' });
+    }
+    if (req.telegramId !== String(telegramId)) {
+      return res.status(403).json({ error: 'Forbidden: You cannot deposit into another user wallet.' });
+    }
+
+    const parsedAmount = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100000) {
+      return res.status(400).json({ error: 'Please enter a valid top-up amount between ₹1 and ₹1,00,000.' });
+    }
+
+    const cleanPaymentId = String(paymentId).trim();
+    if (!cleanPaymentId) {
+      return res.status(400).json({ error: 'Valid 12-digit UTR / Transaction ID is required.' });
+    }
+
+    // 1. Double-spend check on raw input
+    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
+    if (spentTxn) {
+      return res.status(400).json({ error: 'This transaction/UTR ID has already been verified and used.' });
+    }
+
+    // 2. Verify with Slice Gateway API (allow up to 15s for 1-2s latency)
+    let foundTxn: any = null;
+    try {
+      const sliceRes = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
+      const data = sliceRes.data;
+      if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
+        const txn = data.transaction;
+        const txnAmount = Number(txn.amount);
+        if (Number.isFinite(txnAmount) && Math.abs(txnAmount - parsedAmount) < 1.0) {
+          foundTxn = {
+            utr: String(txn.utr || txn.txnId || cleanPaymentId).trim(),
+            txn_id: String(txn.txnId || txn.utr || cleanPaymentId).trim(),
+            amount: Math.round(txnAmount * 100) / 100,
+            payer: String(txn.payer || '').trim(),
+          };
+        }
+      }
+    } catch (apiErr: any) {
+      console.error("[Wallet Deposit Slice Verification Error]", apiErr?.message || apiErr);
+      return res.status(502).json({ error: 'Slice payment gateway network error. Please try again in a few seconds.' });
+    }
+
+    if (!foundTxn) {
+      return res.status(404).json({
+        error: `Transaction not found on Slice Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ionfwarush@slc and entered the exact UTR.`
+      });
+    }
+
+    const finalUtr = foundTxn.utr || cleanPaymentId;
+    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const creditAmount = foundTxn.amount;
+
+    // 3. Double-spend check on resolved identifiers
+    const [dupUtr, dupTxn] = await Promise.all([
+      UsedTransaction.findOne({ transactionId: finalUtr }),
+      UsedTransaction.findOne({ transactionId: finalTxnId }),
+    ]);
+    if (dupUtr || dupTxn) {
+      return res.status(400).json({ error: 'This transaction has already been credited to a wallet or order.' });
+    }
+
+    // 4. Mark spent FIRST with unique index protection so parallel retries cannot double-credit
+    try {
+      await UsedTransaction.create({
+        transactionId: finalUtr,
+        telegramId: String(telegramId),
+        amount: creditAmount,
+        type: 'wallet_deposit',
+      });
+      if (finalTxnId && finalTxnId !== finalUtr) {
+        await UsedTransaction.create({
+          transactionId: finalTxnId,
+          telegramId: String(telegramId),
+          amount: creditAmount,
+          type: 'wallet_deposit',
+        });
+      }
+    } catch (dupErr: any) {
+      if (dupErr?.code === 11000) {
+        return res.status(400).json({ error: 'This transaction was already processed.' });
+      }
+      throw dupErr;
+    }
+
+    // 5. Ensure user exists & atomically credit INR balance
+    const tgId = String(telegramId);
+    await BotUser.updateOne(
+      { telegramId: tgId },
+      { $setOnInsert: { telegramId: tgId, firstName: 'Telegram User', encCoins: 0, inrBalance: 0 } },
+      { upsert: true }
+    );
+
+    const creditedUser = await BotUser.findOneAndUpdate(
+      { telegramId: tgId },
+      { $inc: { inrBalance: creditAmount } },
+      { new: true }
+    );
+
+    const newBalance = Math.round(Number(creditedUser?.inrBalance || creditAmount) * 100) / 100;
+    await BotUser.updateOne(
+      { telegramId: tgId },
+      {
+        $set: { inrBalance: newBalance },
+        $push: {
+          walletHistory: {
+            type: 'deposit',
+            amount: creditAmount,
+            balanceAfter: newBalance,
+            description: `Added INR to Balance via Slice UPI`,
+            referenceId: finalUtr,
+            status: 'Success',
+            date: new Date(),
+          },
+        },
+      }
+    );
+
+    // 6. Send Telegram confirmation DM
+    try {
+      const botInstance = getBot();
+      if (botInstance) {
+        await botInstance.telegram.sendMessage(
+          tgId,
+          `💰 *Wallet Balance Added!* 💰\n\n` +
+          `➕ *Deposited:* ₹${creditAmount.toFixed(2)}\n` +
+          `💳 *Updated Balance:* ₹${newBalance.toFixed(2)}\n` +
+          `🆔 *UTR:* \`${finalUtr}\`\n\n` +
+          `You can now use your Balance to buy Shop items instantly or donate to support us!`,
+          { parse_mode: 'Markdown' }
+        );
+      }
+    } catch (botErr) {
+      console.warn("[Wallet Deposit DM failed]", botErr);
+    }
+
+    res.json({
+      success: true,
+      amount: creditAmount,
+      inrBalance: newBalance,
+      utr: finalUtr,
+      txnId: finalTxnId,
+      message: `₹${creditAmount.toFixed(2)} added to your INR Balance!`,
+    });
+  } catch (err: any) {
+    console.error("[Wallet Deposit Error]", err);
+    res.status(500).json({ error: err.message || 'Deposit verification failed.' });
+  }
+});
+
+apiRouter.post('/api/shop/pay-with-balance', requireUserAuth, async (req: any, res) => {
+  const { telegramId, productId, creditsCount, couponCode, botRef } = req.body;
+  if (!telegramId || !productId) {
+    return res.status(400).json({ error: 'Telegram ID and product ID are required.' });
+  }
+  if (req.telegramId !== String(telegramId)) {
+    return res.status(403).json({ error: 'Forbidden: You cannot spend balance for another user.' });
+  }
+
+  const tgId = String(telegramId);
+  let debitedAmount = 0;
+
+  try {
+    const user = await BotUser.findOne({ telegramId: tgId });
+    if (!user) {
+      return res.status(404).json({ error: `User with Telegram ID ${tgId} not found. Start the bot first.` });
+    }
+
+    const [tiersSetting, shopSettingsSetting] = await Promise.all([
+      Setting.findOne({ key: 'subscriptionTiers' }),
+      Setting.findOne({ key: 'shopSettings' }),
+    ]);
+    const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
+    const shopSettings = shopSettingsSetting?.value || {};
+
+    const isSubscription = productId === 'premium' || String(productId).startsWith('tier_');
+
+    let serverFinalPrice = 0;
+    let finalProductName = '';
+    let matchedTier: any = null;
+    let activeCoupon: any = null;
+    let pCount = 0;
+
+    if (isSubscription) {
+      if (isActiveSuperSubscriber(user)) {
+        return res.status(400).json({ error: 'You already hold an active Super Subscription with maximum privileges.' });
+      }
+
+      if (productId === 'premium') {
+        matchedTier = {
+          id: 'premium',
+          name: 'Bot Paid Subscription',
+          price: Number(shopSettings.premiumMonthlyPrice || 80),
+          discountPercent: Number(shopSettings.premiumDiscountPercent || 15),
+          commands: [],
+        };
+      } else {
+        matchedTier = tiers.find((t: any) => t.id === productId);
+      }
+
+      if (!matchedTier) {
+        return res.status(404).json({ error: 'Selected subscription tier not found.' });
+      }
+
+      // Check upgrade-only policy
+      if (user.isPremium && user.premiumTier) {
+        const currentTierConfig = user.premiumTier === 'premium'
+          ? { price: Number(shopSettings.premiumMonthlyPrice || 80) }
+          : tiers.find((t: any) => t.id === user.premiumTier);
+        const currentPrice = currentTierConfig ? Number(currentTierConfig.price) : 0;
+        const newPrice = Number(matchedTier.price || 0);
+        if (currentPrice > 0 && newPrice <= currentPrice) {
+          return res.status(400).json({ error: 'You can only upgrade your subscription to a higher-priced tier.' });
+        }
+      }
+
+      let basePrice = Number(matchedTier.price);
+      if (couponCode) {
+        const cleanCode = String(couponCode).trim().toUpperCase();
+        activeCoupon = await Coupon.findOne({ code: cleanCode });
+        if (!activeCoupon) return res.status(400).json({ error: 'Applied coupon code is invalid.' });
+        if (!activeCoupon.isActive) return res.status(400).json({ error: 'Applied coupon code is no longer active.' });
+        if (activeCoupon.usedCount >= activeCoupon.maxUses) return res.status(400).json({ error: 'Applied coupon code limit has been reached.' });
+        if (activeCoupon.tierId !== 'all' && activeCoupon.tierId !== productId) {
+          return res.status(400).json({ error: 'Applied coupon code does not apply to this subscription tier.' });
+        }
+        const discountAmt = (basePrice * Number(activeCoupon.discountPercent || 0)) / 100;
+        basePrice = Math.max(0, Math.round((basePrice - discountAmt) * 100) / 100);
+      }
+
+      serverFinalPrice = Math.round(basePrice * 100) / 100;
+      finalProductName = `${matchedTier.name} Subscription`;
+    } else {
+      // Command credits pack — always compute authoritative price from DB
+      const cmd = await Command.findOne({ command: productId, isCreditBased: true, isForSale: true });
+      if (!cmd) {
+        return res.status(404).json({ error: 'Command credit pack is unavailable for sale.' });
+      }
+      pCount = Math.floor(Number(creditsCount));
+      const minLimit = Number(cmd.minPurchaseCredits || 10);
+      if (!Number.isFinite(pCount) || pCount < minLimit || pCount > 1000000) {
+        return res.status(400).json({ error: `Minimum purchase is ${minLimit} credits.` });
+      }
+
+      const pricePer = Number(cmd.pricePerCredit || 0.5);
+      const originalPrice = Math.round(pCount * pricePer * 100) / 100;
+
+      let discountPercent = 0;
+      if (isActiveSuperSubscriber(user)) {
+        discountPercent = Math.max(Number(shopSettings.premiumDiscountPercent || 0), 25);
+      } else if (user.isPremium) {
+        discountPercent = Number(shopSettings.premiumDiscountPercent || 0);
+        if (user.premiumTier) {
+          const userTier = tiers.find((t: any) => t.id === user.premiumTier);
+          if (userTier && userTier.discountPercent !== undefined) {
+            discountPercent = Number(userTier.discountPercent);
+          }
+        }
+      }
+
+      const discountAmount = Math.round(((originalPrice * discountPercent) / 100) * 100) / 100;
+      serverFinalPrice = Math.max(0, Math.round((originalPrice - discountAmount) * 100) / 100);
+      finalProductName = `${pCount} Credits for ${productId}`;
+    }
+
+    if (!Number.isFinite(serverFinalPrice) || serverFinalPrice < 0) {
+      return res.status(400).json({ error: 'Invalid calculated product price.' });
+    }
+
+    // Atomic INR Balance check + deduction
+    const debitedUser = await BotUser.findOneAndUpdate(
+      { telegramId: tgId, inrBalance: { $gte: serverFinalPrice } },
+      { $inc: { inrBalance: -serverFinalPrice } },
+      { new: true }
+    );
+
+    if (!debitedUser) {
+      const available = Math.round(Number(user.inrBalance || 0) * 100) / 100;
+      return res.status(400).json({
+        error: `Insufficient INR Balance. Required ₹${serverFinalPrice.toFixed(2)}, your balance is ₹${available.toFixed(2)}. Please top up your wallet first.`
+      });
+    }
+    debitedAmount = serverFinalPrice;
+
+    const balRef = `BAL-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    if (isSubscription) {
+      debitedUser.isPremium = true;
+      debitedUser.premiumTier = productId.startsWith('tier_') ? productId : 'tier_gold';
+      const currentExpiry = debitedUser.premiumExpiresAt ? new Date(debitedUser.premiumExpiresAt).getTime() : Date.now();
+      const baseTime = currentExpiry > Date.now() ? currentExpiry : Date.now();
+      debitedUser.premiumExpiresAt = new Date(baseTime + 30 * 24 * 60 * 60 * 1000);
+
+      if (Array.isArray(matchedTier?.commands)) {
+        if (!debitedUser.commonCredits) debitedUser.commonCredits = new Map();
+        for (const cmdConfig of matchedTier.commands) {
+          const bonusCredits = Number(cmdConfig.bonusCommonCredits || 0);
+          if (cmdConfig.command && bonusCredits > 0) {
+            const cur = debitedUser.commonCredits.get(cmdConfig.command) || 0;
+            debitedUser.commonCredits.set(cmdConfig.command, cur + bonusCredits);
+          }
+        }
+        debitedUser.markModified('commonCredits');
+      }
+    } else {
+      if (!debitedUser.commonCredits) debitedUser.commonCredits = new Map();
+      const cur = debitedUser.commonCredits.get(productId) || 0;
+      debitedUser.commonCredits.set(productId, cur + pCount);
+      debitedUser.markModified('commonCredits');
+    }
+
+    if (activeCoupon) {
+      activeCoupon.usedCount = (activeCoupon.usedCount || 0) + 1;
+      await activeCoupon.save();
+      finalProductName = `${finalProductName} (Coupon: ${activeCoupon.code} -${activeCoupon.discountPercent}%)`;
+    }
+
+    const updatedBalance = Math.round(Number(debitedUser.inrBalance || 0) * 100) / 100;
+    debitedUser.inrBalance = updatedBalance;
+    debitedUser.purchaseHistory.push({
+      productId,
+      productName: finalProductName,
+      price: serverFinalPrice,
+      transactionId: balRef,
+      utr: 'WALLET_BALANCE',
+      date: new Date(),
+      status: 'Success',
+    });
+    debitedUser.walletHistory.push({
+      type: 'purchase',
+      amount: serverFinalPrice,
+      balanceAfter: updatedBalance,
+      description: finalProductName,
+      referenceId: balRef,
+      status: 'Success',
+      date: new Date(),
+    });
+
+    await debitedUser.save();
+    debitedAmount = 0; // committed cleanly
+
+    if (botRef) {
+      try {
+        await creditMirrorBotCommission(botRef, serverFinalPrice, finalProductName || productId);
+      } catch (commissionErr: any) {
+        console.error("[Balance Purchase Commission Error]", commissionErr.message);
+      }
+    }
+
+    // Notify via Telegram
+    try {
+      let botInstance = getBot();
+      if (botRef) {
+        const mirroredBot = await getMirroredBotInstanceByUsername(botRef);
+        if (mirroredBot) botInstance = mirroredBot;
+      }
+      if (botInstance) {
+        const extraLine = isSubscription
+          ? `\n⏳ *Premium Expiry:* ${new Date(debitedUser.premiumExpiresAt).toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric' })}`
+          : `\n🔋 *Updated ${productId} Credits:* ${debitedUser.commonCredits?.get(productId) || 0}`;
+
+        await botInstance.telegram.sendMessage(
+          tgId,
+          `🎉 *Order Confirmed (Wallet Balance)!* 🎉\n\n` +
+          `📦 *Item:* ${finalProductName}\n` +
+          `💰 *Paid from Balance:* ₹${serverFinalPrice.toFixed(2)}\n` +
+          `💳 *Remaining Balance:* ₹${updatedBalance.toFixed(2)}\n` +
+          `🆔 *Ref ID:* \`${balRef}\`${extraLine}`,
+          { parse_mode: 'Markdown' }
+        );
+      }
+    } catch (botErr) {
+      console.warn("[Balance Purchase DM failed]", botErr);
+    }
+
+    res.json({
+      success: true,
+      inrBalance: updatedBalance,
+      pricePaid: serverFinalPrice,
+      productName: finalProductName,
+      referenceId: balRef,
+      message: `${finalProductName} activated using INR Balance!`,
+    });
+  } catch (err: any) {
+    if (debitedAmount > 0) {
+      await BotUser.findOneAndUpdate({ telegramId: tgId }, { $inc: { inrBalance: debitedAmount } }).catch(() => {});
+    }
+    console.error("[Shop Pay With Balance Error]", err);
+    res.status(500).json({ error: err.message || 'Balance checkout failed.' });
+  }
+});
+
+apiRouter.post('/api/super-sub/pay-with-balance', requireUserAuth, async (req: any, res) => {
+  try {
+    const { telegramId } = req.body;
+    if (!telegramId) {
+      return res.status(400).json({ error: 'Telegram ID is required.' });
+    }
+    if (req.telegramId !== String(telegramId)) {
+      return res.status(403).json({ error: 'Forbidden: You cannot pay for another user.' });
+    }
+
+    const user = await BotUser.findOne({ telegramId: String(telegramId) });
+    const result = await purchaseSuperSubscriptionWithBalance({
+      telegramId: String(telegramId),
+      username: user?.username,
+      firstName: user?.firstName,
+      source: 'webapp',
+    });
+
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error, code: result.code });
+    }
+
+    try {
+      const botInstance = getBot();
+      if (botInstance) {
+        const expStr = result.expiresAt
+          ? new Date(result.expiresAt).toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric' })
+          : "3 Months";
+        await botInstance.telegram.sendMessage(
+          String(telegramId),
+          `🎉 *SUPER SUBSCRIPTION ACTIVATED (WALLET BALANCE)!* 🎉\n\n` +
+          `🏆 *Claimed Slot:* #${result.slotNumber} / ${SUPER_SUB_MAX_SLOTS}\n` +
+          `💰 *Paid from Balance:* ₹${SUPER_SUB_PRICE}\n` +
+          `💳 *Remaining Balance:* ₹${Number(result.inrBalance || 0).toFixed(2)}\n` +
+          `⏳ *Valid Until:* *${expStr}* (3 Months)\n` +
+          `⚡ *10× Daily Credits* & all locked features are now active!`,
+          { parse_mode: 'Markdown' }
+        );
+      }
+    } catch (botErr) {
+      console.warn("[SuperSub Balance DM failed]", botErr);
+    }
+
+    res.json({
+      success: true,
+      slotNumber: result.slotNumber,
+      soldCount: result.soldCount,
+      remainingSlots: result.remainingSlots,
+      isSoldOut: result.isSoldOut,
+      expiresAt: result.expiresAt,
+      inrBalance: result.inrBalance,
+      message: `Super Subscription Slot #${result.slotNumber}/3 activated via Wallet Balance!`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Super Subscription balance purchase failed.' });
+  }
+});
+
+apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: any, res) => {
+  try {
+    const { telegramId, name, amount } = req.body;
+    if (!telegramId) {
+      return res.status(400).json({ error: 'Telegram ID is required to donate using balance.' });
+    }
+    if (req.telegramId !== String(telegramId)) {
+      return res.status(403).json({ error: 'Forbidden: You cannot donate from another user wallet.' });
+    }
+
+    const parsedAmount = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1000000) {
+      return res.status(400).json({ error: 'Please specify a valid INR donation amount.' });
+    }
+
+    const tgId = String(telegramId);
+    const existing = await BotUser.findOne({ telegramId: tgId });
+    if (!existing) {
+      return res.status(404).json({ error: 'User wallet not found. Please start the bot and top up your balance first.' });
+    }
+
+    const debitedUser = await BotUser.findOneAndUpdate(
+      { telegramId: tgId, inrBalance: { $gte: parsedAmount } },
+      { $inc: { inrBalance: -parsedAmount } },
+      { new: true }
+    );
+
+    if (!debitedUser) {
+      const available = Math.round(Number(existing.inrBalance || 0) * 100) / 100;
+      return res.status(400).json({
+        error: `Insufficient INR Balance. Your available balance is ₹${available.toFixed(2)}.`
+      });
+    }
+
+    const updatedBalance = Math.round(Number(debitedUser.inrBalance || 0) * 100) / 100;
+    const balRef = `BAL-DON-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    await BotUser.updateOne(
+      { telegramId: tgId },
+      {
+        $set: { inrBalance: updatedBalance },
+        $push: {
+          walletHistory: {
+            type: 'donation',
+            amount: parsedAmount,
+            balanceAfter: updatedBalance,
+            description: 'Community Donation to @encorexosint',
+            referenceId: balRef,
+            status: 'Success',
+            date: new Date(),
+          },
+        },
+      }
+    );
+
+    const donorDisplayName = String(name || '').trim() || debitedUser.firstName || (debitedUser.username ? `@${debitedUser.username}` : 'Anonymous');
+
+    const newDonation = await Donation.create({
+      name: donorDisplayName,
+      amount: parsedAmount,
+      method: 'balance',
+      utr: balRef,
+      status: 'Approved',
+    });
+
+    const reqProtocol = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    const currentOrigin = `${reqProtocol}://${req.headers.host}`;
+    await updateDonationMessage(currentOrigin);
+
+    try {
+      const botInstance = getBot();
+      if (botInstance) {
+        await botInstance.telegram.sendMessage(
+          tgId,
+          `❤️ *Thank You for Your Donation!* ❤️\n\n` +
+          `💰 *Contributed:* ₹${parsedAmount.toFixed(2)} (from Wallet Balance)\n` +
+          `💳 *Remaining Balance:* ₹${updatedBalance.toFixed(2)}\n` +
+          `🏆 The @encorexosint channel leaderboard has been updated!`,
+          { parse_mode: 'Markdown' }
+        );
+      }
+    } catch (botErr) {
+      console.warn("[Balance Donation DM failed]", botErr);
+    }
+
+    res.json({
+      success: true,
+      inrBalance: updatedBalance,
+      donation: newDonation,
+      message: `Thank you! ₹${parsedAmount.toFixed(2)} donated from your Balance.`,
+    });
+  } catch (err: any) {
+    console.error("[Donation Pay With Balance Error]", err);
+    res.status(500).json({ error: err.message || 'Balance donation failed.' });
+  }
+});
+
 
 

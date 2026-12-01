@@ -156,6 +156,7 @@ export function Users() {
               <tr>
                 <th className="px-6 py-3">User</th>
                 <th className="px-6 py-3">Telegram ID</th>
+                <th className="px-6 py-3 text-center">INR Balance</th>
                 <th className="px-6 py-3 text-center">ENC Coins</th>
                 <th className="px-6 py-3 text-center">Interactions</th>
                 <th className="px-6 py-3 text-center">Role & Access</th>
@@ -166,14 +167,14 @@ export function Users() {
             <tbody className="divide-y divide-gray-100">
               {loading && allUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-6 py-12 text-center text-gray-400 text-sm">
+                  <td colSpan={8} className="px-6 py-12 text-center text-gray-400 text-sm">
                     <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2 text-indigo-500" />
                     Loading all users from database...
                   </td>
                 </tr>
               ) : displayedUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-6 py-12 text-center text-gray-500 text-sm">
+                  <td colSpan={8} className="px-6 py-12 text-center text-gray-500 text-sm">
                     {searchQuery ? `No users found matching "${searchQuery}".` : 'No users registered yet.'}
                   </td>
                 </tr>
@@ -188,6 +189,11 @@ export function Users() {
                       {u.hasStartedBot ? <p className="text-[10px] text-green-600 mt-0.5">Started Bot in PM</p> : <p className="text-[10px] text-gray-400 mt-0.5">Hasn't PM'ed bot</p>}
                     </td>
                     <td className="px-6 py-4 text-gray-500 font-mono select-all font-semibold">{u.telegramId}</td>
+                    <td className="px-6 py-4 text-center">
+                      <span className="inline-flex items-center font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2.5 py-0.5 rounded-full text-xs tabular-nums">
+                        ₹{Number(u.inrBalance || 0).toFixed(2)}
+                      </span>
+                    </td>
                     <td className="px-6 py-4 text-center">
                       <span className="inline-flex items-center gap-1 font-bold text-amber-600 bg-amber-50 border border-amber-200/60 px-2 py-0.5 rounded-full text-xs">
                         <Coins className="w-3 h-3" />
@@ -266,6 +272,7 @@ function UserCreditsModal({ user, onClose, onSave }: any) {
   const [groupCreditOverride, setGroupCreditOverride] = useState<{ enabled: boolean, limit: number, isUnlimited: boolean }>({ enabled: false, limit: 50, isUnlimited: false });
   const [commonCredits, setCommonCredits] = useState<Record<string, number>>({});
   const [encCoins, setEncCoins] = useState<number>(user.encCoins || 0);
+  const [inrBalance, setInrBalance] = useState<number>(Number(user.inrBalance || 0));
 
   useEffect(() => {
     Promise.all([
@@ -293,6 +300,7 @@ function UserCreditsModal({ user, onClose, onSave }: any) {
       
       setCommonCredits(user.commonCredits || {});
       setEncCoins(user.encCoins || 0);
+      setInrBalance(Number(user.inrBalance || 0));
       
       setGroupCreditOverride({
           enabled: user.groupCreditsLimit !== undefined && user.groupCreditsLimit !== null,
@@ -318,6 +326,7 @@ function UserCreditsModal({ user, onClose, onSave }: any) {
           commandCredits: updatedCredits,
           commonCredits: commonCredits,
           encCoins: encCoins,
+          inrBalance: Math.max(0, Math.round(Number(inrBalance || 0) * 100) / 100),
           groupCreditsLimit: groupCreditOverride.enabled ? groupCreditOverride.limit : null,
           isGroupUnlimited: groupCreditOverride.isUnlimited
       });
@@ -400,6 +409,38 @@ function UserCreditsModal({ user, onClose, onSave }: any) {
                 >
                   Reset to 0
                 </button>
+              </div>
+            </div>
+          </div>
+
+          {/* INR Wallet Balance Editor Section */}
+          <div className="bg-white border rounded-lg p-5">
+            <div className="flex justify-between items-center pb-3 border-b border-gray-100 mb-4">
+              <div>
+                <h4 className="font-bold text-gray-800">INR Wallet Balance (₹)</h4>
+                <p className="text-xs text-gray-500">Adjust this user's INR deposit balance used for Shop purchases &amp; Donations.</p>
+              </div>
+              <div className="text-right">
+                <span className="text-xs font-medium text-gray-500 block">Current INR Balance</span>
+                <span className="font-bold text-emerald-700 text-base tabular-nums">₹{Number(inrBalance || 0).toFixed(2)}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm font-medium text-gray-700">Set INR Balance:</span>
+              <input 
+                type="number" 
+                min={0}
+                step="0.01"
+                className="border border-emerald-300 w-32 px-3 py-1.5 rounded-lg text-center font-bold text-sm focus:ring-2 focus:ring-emerald-400 focus:outline-none tabular-nums" 
+                value={inrBalance} 
+                onChange={e => setInrBalance(Math.max(0, parseFloat(e.target.value) || 0))} 
+              />
+              <div className="flex gap-1.5">
+                <button type="button" onClick={() => setInrBalance(b => Math.round((b + 50) * 100) / 100)} className="px-2.5 py-1 text-xs bg-emerald-50 text-emerald-700 font-semibold rounded hover:bg-emerald-100 border border-emerald-200 cursor-pointer">+₹50</button>
+                <button type="button" onClick={() => setInrBalance(b => Math.round((b + 100) * 100) / 100)} className="px-2.5 py-1 text-xs bg-emerald-50 text-emerald-700 font-semibold rounded hover:bg-emerald-100 border border-emerald-200 cursor-pointer">+₹100</button>
+                <button type="button" onClick={() => setInrBalance(b => Math.round((b + 500) * 100) / 100)} className="px-2.5 py-1 text-xs bg-emerald-50 text-emerald-700 font-semibold rounded hover:bg-emerald-100 border border-emerald-200 cursor-pointer">+₹500</button>
+                <button type="button" onClick={() => setInrBalance(0)} className="px-2.5 py-1 text-xs bg-gray-50 text-gray-600 font-semibold rounded hover:bg-gray-100 border border-gray-200 cursor-pointer">Reset ₹0</button>
               </div>
             </div>
           </div>

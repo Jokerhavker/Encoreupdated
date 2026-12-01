@@ -410,6 +410,181 @@ export async function purchaseSuperSubscription(params: {
   }
 }
 
+export async function purchaseSuperSubscriptionWithBalance(params: {
+  telegramId: string;
+  username?: string;
+  firstName?: string;
+  source?: "bot" | "webapp";
+}): Promise<PurchaseSuperSubResult & { inrBalance?: number }> {
+  const telegramId = String(params.telegramId || "").trim();
+  const source = params.source || "webapp";
+
+  if (!telegramId) {
+    return { ok: false, code: "INVALID_INPUT", error: "Telegram ID is required." };
+  }
+
+  let balanceDeducted = false;
+  try {
+    const currentStatus = await refreshSuperSubCache();
+    if (currentStatus.isSoldOut) {
+      return {
+        ok: false,
+        code: "SOLD_OUT",
+        error: "Sold Out! All 3/3 Limited-Time Super Subscription slots have already been claimed.",
+        soldCount: currentStatus.soldCount,
+        remainingSlots: 0,
+        isSoldOut: true,
+      };
+    }
+
+    const existingBuyer = await SuperSubscriptionPurchase.findOne({ telegramId });
+    if (existingBuyer) {
+      return {
+        ok: false,
+        code: "ALREADY_OWNED",
+        error: "You have already claimed a Limited-Time Super Subscription slot.",
+      };
+    }
+
+    // Atomically verify & deduct INR Balance
+    const debitedUser = await BotUser.findOneAndUpdate(
+      { telegramId, inrBalance: { $gte: SUPER_SUB_PRICE } },
+      { $inc: { inrBalance: -SUPER_SUB_PRICE } },
+      { new: true }
+    );
+
+    if (!debitedUser) {
+      const existingUser = await BotUser.findOne({ telegramId });
+      const available = existingUser ? Number(existingUser.inrBalance || 0) : 0;
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        error: `Insufficient INR Balance. Required ₹${SUPER_SUB_PRICE}, your balance is ₹${available.toFixed(2)}. Top up your wallet first or pay via FamPay UPI.`,
+      };
+    }
+    balanceDeducted = true;
+
+    const durationMs = SUPER_SUB_DURATION_DAYS * 24 * 60 * 60 * 1000;
+    const baseExpiry = debitedUser.premiumExpiresAt && new Date(debitedUser.premiumExpiresAt).getTime() > Date.now()
+      ? new Date(debitedUser.premiumExpiresAt).getTime()
+      : Date.now();
+    const expiresAt = new Date(baseExpiry + durationMs);
+    const balRef = `BAL-SUPERSUB-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    let claimedDoc: any = null;
+    for (let slot = 1; slot <= SUPER_SUB_MAX_SLOTS; slot++) {
+      const taken = await SuperSubscriptionPurchase.findOne({ slotNumber: slot });
+      if (taken) continue;
+
+      try {
+        claimedDoc = await SuperSubscriptionPurchase.create({
+          slotNumber: slot,
+          telegramId,
+          username: debitedUser.username || params.username,
+          firstName: debitedUser.firstName || params.firstName,
+          amount: SUPER_SUB_PRICE,
+          paymentId: balRef,
+          utr: "WALLET_BALANCE",
+          txnId: balRef,
+          payer: "INR Wallet Balance",
+          purchasedAt: new Date(),
+          expiresAt,
+          source,
+        });
+        break;
+      } catch (createErr: any) {
+        if (createErr?.code === 11000) {
+          const dupUser = await SuperSubscriptionPurchase.findOne({ telegramId });
+          if (dupUser) {
+            await BotUser.findOneAndUpdate({ telegramId }, { $inc: { inrBalance: SUPER_SUB_PRICE } });
+            balanceDeducted = false;
+            return {
+              ok: false,
+              code: "ALREADY_OWNED",
+              error: "You have already claimed a Super Subscription slot.",
+            };
+          }
+          continue;
+        }
+        throw createErr;
+      }
+    }
+
+    if (!claimedDoc) {
+      await BotUser.findOneAndUpdate({ telegramId }, { $inc: { inrBalance: SUPER_SUB_PRICE } });
+      balanceDeducted = false;
+      await refreshSuperSubCache();
+      return {
+        ok: false,
+        code: "SOLD_OUT",
+        error: "Sold Out! All 3/3 Super Subscription slots were claimed before your checkout completed. Your ₹999 balance was not charged.",
+        soldCount: SUPER_SUB_MAX_SLOTS,
+        remainingSlots: 0,
+        isSoldOut: true,
+      };
+    }
+
+    const updatedUser = await BotUser.findOneAndUpdate(
+      { telegramId },
+      {
+        $set: {
+          isPremium: true,
+          isSuperSubscriber: true,
+          premiumTier: SUPER_SUB_PRODUCT_ID,
+          premiumExpiresAt: expiresAt,
+          superSubExpiresAt: expiresAt,
+        },
+        $push: {
+          purchaseHistory: {
+            productId: SUPER_SUB_PRODUCT_ID,
+            productName: `Super Subscription (Slot #${claimedDoc.slotNumber}/3 — 3 Months, 10x Credits)`,
+            price: SUPER_SUB_PRICE,
+            transactionId: balRef,
+            utr: "WALLET_BALANCE",
+            date: new Date(),
+            status: "Success",
+          },
+          walletHistory: {
+            type: "purchase",
+            amount: SUPER_SUB_PRICE,
+            balanceAfter: Math.round(Number(debitedUser.inrBalance || 0) * 100) / 100,
+            description: `Super Subscription (Slot #${claimedDoc.slotNumber}/3 — 3 Months)`,
+            referenceId: balRef,
+            status: "Success",
+            date: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
+
+    const updatedState = await refreshSuperSubCache();
+
+    return {
+      ok: true,
+      slotNumber: claimedDoc.slotNumber,
+      soldCount: updatedState.soldCount,
+      remainingSlots: updatedState.remainingSlots,
+      isSoldOut: updatedState.isSoldOut,
+      expiresAt,
+      utr: "WALLET_BALANCE",
+      txnId: balRef,
+      payer: "INR Wallet Balance",
+      inrBalance: Math.round(Number(updatedUser?.inrBalance ?? debitedUser.inrBalance ?? 0) * 100) / 100,
+    };
+  } catch (err: any) {
+    if (balanceDeducted) {
+      await BotUser.findOneAndUpdate({ telegramId }, { $inc: { inrBalance: SUPER_SUB_PRICE } }).catch(() => {});
+    }
+    console.error("[purchaseSuperSubscriptionWithBalance Error]", err);
+    return {
+      ok: false,
+      code: "ERROR",
+      error: err?.message || "Unexpected error while purchasing Super Subscription from balance.",
+    };
+  }
+}
+
 export function buildSuperSubButtonForContext(isGroup: boolean, botUsername?: string) {
   if (!isSuperSubAvailableSync()) return null;
   if (isGroup && botUsername) {

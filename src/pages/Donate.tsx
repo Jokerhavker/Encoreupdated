@@ -1,15 +1,46 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
-import { Heart, QrCode, Clipboard, Check, AlertCircle, Sparkles, Shield, Coins } from 'lucide-react';
+import {
+  Heart,
+  QrCode,
+  Clipboard,
+  Check,
+  Coins,
+  Wallet,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  ArrowLeft,
+  Plus,
+  ExternalLink,
+} from 'lucide-react';
+
+function getTelegramAuthHeaders(tgId: string) {
+  const initData = (window as any).Telegram?.WebApp?.initData || '';
+  return {
+    ...(tgId ? { 'x-telegram-id': tgId } : {}),
+    ...(initData ? { 'x-telegram-init-data': initData } : {}),
+  };
+}
 
 export default function Donate() {
-  const [activeTab, setActiveTab] = useState<'upi' | 'crypto'>('upi');
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+
+  const [userId, setUserId] = useState('');
+  const [user, setUser] = useState<any>(null);
+  const [activeTab, setActiveTab] = useState<'balance' | 'upi' | 'crypto'>('upi');
   const [config, setConfig] = useState<any>({
     payeeUpi: 'ionfwarush@slc',
     cryptoCurrencyName: 'USDT (TRC-20)',
     cryptoWalletAddress: '',
-    showCrypto: false
+    showCrypto: false,
   });
+
+  // Balance Donation Form States
+  const [balName, setBalName] = useState('');
+  const [balAmount, setBalAmount] = useState('50');
 
   // UPI Form States
   const [upiName, setUpiName] = useState('');
@@ -21,45 +52,124 @@ export default function Donate() {
   const [cryptoAmount, setCryptoAmount] = useState('');
   const [cryptoUtr, setCryptoUtr] = useState('');
 
-  // Status/Messages
+  // Status / Feedback
   const [loading, setLoading] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchConfig();
-  }, []);
-
-  const fetchConfig = async () => {
+  const fetchUserBalance = useCallback(async (tgId: string) => {
+    if (!tgId) return;
     try {
-      const res = await axios.get('/api/donations/config');
+      const res = await axios.get(`/api/users/telegram/${tgId}`, {
+        headers: getTelegramAuthHeaders(tgId),
+      });
       if (res.data) {
-        setConfig(res.data);
-        if (!res.data.showCrypto) {
-          setActiveTab('upi');
+        setUser(res.data);
+        if (Number(res.data.inrBalance || 0) > 0) {
+          setActiveTab((prev) => (prev === 'upi' ? 'balance' : prev));
+        }
+        if (res.data.firstName) {
+          setBalName((prev) => prev || res.data.firstName);
+          setUpiName((prev) => prev || res.data.firstName);
         }
       }
-    } catch (err) {
-      console.error('Failed to load donation config', err);
+    } catch {
+      // Public visitors outside Telegram Mini App fall back smoothly to UPI / Crypto
     }
+  }, []);
+
+  useEffect(() => {
+    let uId = searchParams.get('userid') || '';
+    if (!uId) {
+      const tgUser = (window as any).Telegram?.WebApp?.initDataUnsafe?.user;
+      if (tgUser?.id) {
+        uId = String(tgUser.id);
+      }
+    }
+    if (uId) {
+      setUserId(uId);
+      fetchUserBalance(uId);
+    }
+
+    const tgWebApp = (window as any).Telegram?.WebApp;
+    if (tgWebApp?.ready) {
+      tgWebApp.ready();
+      tgWebApp.expand?.();
+    }
+
+    axios
+      .get('/api/donations/config')
+      .then((res) => {
+        if (res.data) {
+          setConfig(res.data);
+        }
+      })
+      .catch((err) => console.error('Failed to load donation config', err));
+  }, [searchParams, fetchUserBalance]);
+
+  const copyText = (value: string, key: string) => {
+    if (!value) return;
+    navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1800);
   };
 
-  const copyAddress = () => {
-    if (!config.cryptoWalletAddress) return;
-    navigator.clipboard.writeText(config.cryptoWalletAddress);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const inrBalance = Number(user?.inrBalance || 0);
+
+  const handleBalanceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userId || !user) {
+      setErrorMsg('Open Donate from the bot or Shop WebApp to verify your Wallet Balance.');
+      return;
+    }
+    const amt = Number(balAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setErrorMsg('Please enter a valid INR donation amount.');
+      return;
+    }
+    if (amt > inrBalance) {
+      setErrorMsg(`Insufficient Wallet Balance. Available: ₹${inrBalance.toFixed(2)}`);
+      return;
+    }
+
+    setLoading(true);
+    setSuccessMsg('');
+    setErrorMsg('');
+
+    try {
+      const res = await axios.post(
+        '/api/donations/pay-with-balance',
+        {
+          telegramId: userId,
+          name: balName.trim() || user.firstName || 'Anonymous',
+          amount: amt,
+        },
+        { headers: getTelegramAuthHeaders(userId) }
+      );
+
+      if (res.data?.success) {
+        setSuccessMsg(
+          `Thank you! ₹${amt.toFixed(2)} donated from your Wallet Balance. The @encorexosint leaderboard is updated.`
+        );
+        setUser((prev: any) => (prev ? { ...prev, inrBalance: res.data.inrBalance } : prev));
+        setBalAmount('');
+      }
+    } catch (err: any) {
+      setErrorMsg(err.response?.data?.error || 'Could not process balance donation.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleUpiSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!upiAmount || isNaN(Number(upiAmount)) || Number(upiAmount) <= 0) {
-      setErrorMsg('Please specify a valid subscription/donation amount.');
+      setErrorMsg('Please enter a valid INR amount.');
       return;
     }
     if (!upiUtr.trim()) {
-      setErrorMsg('Transaction Ref/UTR is required for instant Fampay tracking.');
+      setErrorMsg('Transaction Ref / UTR is required for Slice verification.');
       return;
     }
 
@@ -71,19 +181,20 @@ export default function Donate() {
       const res = await axios.post('/api/donations/verify-upi', {
         name: upiName.trim() || 'Anonymous',
         amount: Number(upiAmount),
-        utr: upiUtr.trim()
+        utr: upiUtr.trim(),
       });
 
       if (res.data?.success) {
-        setSuccessMsg(`🎉 Success! Your donation of ₹${upiAmount} was auto-tracked successfully. Channel leaderboard has been updated!`);
-        setUpiName('');
+        setSuccessMsg(
+          `Thank you! Your ₹${upiAmount} donation was verified and posted to the channel leaderboard.`
+        );
         setUpiAmount('');
         setUpiUtr('');
       } else {
-        setErrorMsg('Fampay tracking failed to confirm transaction.');
+        setErrorMsg('Gateway verification failed to confirm the transaction.');
       }
     } catch (err: any) {
-      setErrorMsg(err.response?.data?.error || 'Tracking verification error. Check UTR ID/Amount again.');
+      setErrorMsg(err.response?.data?.error || 'Verification failed. Double-check UTR and amount.');
     } finally {
       setLoading(false);
     }
@@ -92,11 +203,11 @@ export default function Donate() {
   const handleCryptoSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cryptoAmount || isNaN(Number(cryptoAmount)) || Number(cryptoAmount) <= 0) {
-      setErrorMsg('Please specify a valid numeric dollar amount.');
+      setErrorMsg('Please specify a valid USD amount.');
       return;
     }
     if (!cryptoUtr.trim()) {
-      setErrorMsg('Transaction hash is required for manual confirmation.');
+      setErrorMsg('Transaction hash is required for confirmation.');
       return;
     }
 
@@ -109,12 +220,13 @@ export default function Donate() {
         name: cryptoName.trim() || 'Anonymous',
         amount: Number(cryptoAmount),
         utr: cryptoUtr.trim(),
-        cryptoCurrency: config.cryptoCurrencyName
+        cryptoCurrency: config.cryptoCurrencyName,
       });
 
       if (res.data?.success) {
-        setSuccessMsg(`✨ Received! Your crypto donation of $${cryptoAmount} (${config.cryptoCurrencyName}) has been logged for admin verification. Once verified, it will update the channel!`);
-        setCryptoName('');
+        setSuccessMsg(
+          `Received! Your $${cryptoAmount} (${config.cryptoCurrencyName}) donation is queued for admin approval.`
+        );
         setCryptoAmount('');
         setCryptoUtr('');
       }
@@ -125,181 +237,387 @@ export default function Donate() {
     }
   };
 
-  const upiUrl = `upi://pay?pa=${config.payeeUpi}&pn=EncoreX%20Donations&cu=INR`;
-  const upiQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiUrl)}`;
-  const cryptoQrImageUrl = config.cryptoWalletAddress 
-    ? `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(config.cryptoWalletAddress)}` 
+  const payeeUpi = config.payeeUpi || 'ionfwarush@slc';
+  const parsedUpiAmount = Number(upiAmount) > 0 ? `&am=${Number(upiAmount)}` : '';
+  const upiUrl = `upi://pay?pa=${payeeUpi}&pn=EncoreX%20Donations${parsedUpiAmount}&cu=INR`;
+  const upiQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
+    upiUrl
+  )}`;
+  const cryptoQrImageUrl = config.cryptoWalletAddress
+    ? `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(
+        config.cryptoWalletAddress
+      )}`
     : '';
 
+  const showCryptoTab = Boolean(config.showCrypto && config.cryptoWalletAddress);
+  const showBalanceTab = Boolean(userId && user);
+
   return (
-    <div className="min-h-screen bg-slate-900 text-slate-100 flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-lg bg-slate-800 rounded-2xl shadow-xl border border-slate-700/80 overflow-hidden">
-        {/* Top Branding Header */}
-        <div className="p-6 bg-gradient-to-r from-indigo-600 to-indigo-800 text-center relative">
-          <div className="absolute top-2 right-4 flex items-center gap-1.5 text-[10px] uppercase font-bold text-indigo-200 select-none bg-indigo-900/40 px-2 py-0.5 rounded-full">
-            <Sparkles className="w-3 h-3 text-amber-300 animate-pulse" /> Community Portal
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900 antialiased flex flex-col items-center justify-center p-4">
+      <div className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        {/* Header */}
+        <div className="px-6 py-5 bg-slate-900 text-white flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            {userId && (
+              <button
+                type="button"
+                onClick={() => navigate(`/shop?userid=${userId}`)}
+                aria-label="Back to Store"
+                className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white shrink-0 cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Heart className="w-4 h-4 text-rose-400 fill-rose-400 shrink-0" />
+                <h1 className="text-base sm:text-lg font-bold tracking-tight truncate">
+                  Support @encorexosint
+                </h1>
+              </div>
+              <p className="text-xs text-slate-300 mt-0.5 truncate">
+                Top donors appear live on the channel leaderboard
+              </p>
+            </div>
           </div>
-          <div className="mx-auto w-12 h-12 bg-white/10 rounded-full flex items-center justify-center mb-3">
-            <Heart className="w-7 h-7 text-rose-400 fill-rose-400" />
-          </div>
-          <h2 className="text-xl font-extrabold tracking-tight">Support @encorexosint</h2>
-          <p className="text-xs text-indigo-100 mt-1">Thank you for keeping our OSINT services alive and free for all!</p>
+
+          {showBalanceTab && (
+            <div className="text-right shrink-0">
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 block">
+                Balance
+              </span>
+              <span className="text-sm font-bold text-emerald-400 tabular-nums">
+                ₹{inrBalance.toFixed(2)}
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Tab Selection */}
-        {config.showCrypto && config.cryptoWalletAddress && (
-          <div className="flex border-b border-slate-700">
+        {/* Payment Method Tabs */}
+        <div className="p-2 bg-slate-50 border-b border-slate-200 flex gap-1.5">
+          {showBalanceTab && (
             <button
-              onClick={() => { setActiveTab('upi'); setErrorMsg(''); setSuccessMsg(''); }}
-              className={`flex-1 py-3 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 border-b-2 transition ${
-                activeTab === 'upi' ? 'border-indigo-500 text-indigo-400 bg-slate-850' : 'border-transparent text-slate-400 hover:text-slate-300'
+              type="button"
+              onClick={() => {
+                setActiveTab('balance');
+                setErrorMsg('');
+                setSuccessMsg('');
+              }}
+              className={`flex-1 h-10 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                activeTab === 'balance'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              <QrCode className="w-3.5 h-3.5" /> UPI / Fampay
+              <Wallet className="w-3.5 h-3.5" />
+              <span>Wallet Balance</span>
             </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('upi');
+              setErrorMsg('');
+              setSuccessMsg('');
+            }}
+            className={`flex-1 h-10 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              activeTab === 'upi' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>Direct UPI</span>
+          </button>
+          {showCryptoTab && (
             <button
-              onClick={() => { setActiveTab('crypto'); setErrorMsg(''); setSuccessMsg(''); }}
-              className={`flex-1 py-3 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 border-b-2 transition ${
-                activeTab === 'crypto' ? 'border-indigo-500 text-indigo-400 bg-slate-850' : 'border-transparent text-slate-400 hover:text-slate-300'
+              type="button"
+              onClick={() => {
+                setActiveTab('crypto');
+                setErrorMsg('');
+                setSuccessMsg('');
+              }}
+              className={`flex-1 h-10 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                activeTab === 'crypto'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              <Coins className="w-3.5 h-3.5" /> Crypto Native
+              <Coins className="w-3.5 h-3.5" />
+              <span>Crypto</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         <div className="p-6 space-y-4">
           {successMsg && (
-            <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 p-3.5 rounded-xl text-xs font-bold text-center">
-              {successMsg}
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>{successMsg}</span>
             </div>
           )}
+
           {errorMsg && (
-            <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 p-3.5 rounded-xl text-xs font-bold text-center">
-              ⚠️ {errorMsg}
+            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
             </div>
           )}
 
-          {activeTab === 'upi' ? (
-            <form onSubmit={handleUpiSubmit} className="space-y-4 text-left">
-              <div className="bg-slate-900/60 p-4 rounded-xl border border-slate-700/60 flex flex-col items-center">
-                <img 
-                  src={upiQrImageUrl} 
-                  alt="Donation UPI QR" 
-                  className="w-44 h-44 rounded-lg bg-white p-1 border shadow-md"
-                />
-                <div className="mt-3 flex items-center justify-center gap-2 bg-indigo-900/40 border border-indigo-700/50 px-3 py-1.5 rounded-lg text-xs font-mono font-bold text-indigo-200">
-                  <span>{config.payeeUpi || 'ionfwarush@slc'}</span>
-                  <button 
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(config.payeeUpi || 'ionfwarush@slc');
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 2000);
-                    }}
-                    className="text-indigo-400 hover:text-indigo-200"
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Clipboard className="w-3.5 h-3.5" />}
-                  </button>
+          {activeTab === 'balance' && showBalanceTab && (
+            <form onSubmit={handleBalanceSubmit} className="space-y-4">
+              <div className="bg-slate-50 rounded-xl border border-slate-200 p-4 flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                    Available INR Balance
+                  </p>
+                  <p className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
+                    ₹{inrBalance.toFixed(2)}
+                  </p>
                 </div>
-                <span className="text-[10px] text-slate-400 mt-1">Scan QR or copy Slice UPI address to contribute</span>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/shop?userid=${userId}&tab=wallet`)}
+                  className="h-9 px-3 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Top Up
+                </button>
               </div>
 
               <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Your Name / Alias (Optional)</label>
-                <input 
-                  type="text" 
-                  value={upiName}
-                  onChange={(e) => setUpiName(e.target.value)}
-                  placeholder="e.g. John / Anonymous" 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-indigo-500"
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Display Name on Leaderboard (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={balName}
+                  onChange={(e) => setBalName(e.target.value)}
+                  placeholder="e.g. Ayush / Anonymous"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               </div>
 
-              <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Contribution Amount (₹ INR)</label>
-                <input 
-                  type="number" 
-                  value={upiAmount}
-                  onChange={(e) => setUpiAmount(e.target.value)}
-                  placeholder="e.g. 50" 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-white focus:outline-none focus:border-indigo-500"
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Donation Amount (₹ INR)
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {[25, 50, 100, 250].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setBalAmount(String(amt))}
+                      className={`h-9 rounded-lg text-xs font-semibold tabular-nums border cursor-pointer transition-colors ${
+                        Number(balAmount) === amt
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      ₹{amt}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  step="0.01"
+                  value={balAmount}
+                  onChange={(e) => setBalAmount(e.target.value)}
+                  placeholder="Enter INR amount"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               </div>
 
-              <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Transaction UTR / Ref ID (12 Digits)</label>
-                <input 
-                  type="text" 
-                  value={upiUtr}
-                  onChange={(e) => setUpiUtr(e.target.value)}
-                  placeholder="e.g. 627546785553" 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono font-bold text-white focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-
-              <button 
-                type="submit" 
-                disabled={loading}
-                className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white font-extrabold py-3 rounded-xl text-xs transition cursor-pointer"
+              <button
+                type="submit"
+                disabled={loading || inrBalance <= 0}
+                className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
-                {loading ? 'Verifying with Slice Gateway...' : 'VERIFY & SUBMIT DONATION'}
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Processing Donation...</span>
+                  </>
+                ) : (
+                  <span>Donate ₹{Number(balAmount || 0).toFixed(2)} from Balance</span>
+                )}
               </button>
             </form>
-          ) : (
-            <form onSubmit={handleCryptoSubmit} className="space-y-4 text-left">
-              <div className="bg-slate-900/60 p-4 rounded-xl border border-slate-700/60 flex flex-col items-center">
-                {cryptoQrImageUrl && (
-                  <img src={cryptoQrImageUrl} alt="Crypto Wallet QR" className="w-40 h-40 rounded-lg bg-white p-1 border shadow-md mb-2" />
-                )}
-                <div className="flex items-center gap-2 bg-slate-950 border border-slate-700 px-3 py-1.5 rounded-lg text-[11px] font-mono text-slate-200 max-w-full overflow-hidden">
-                  <span className="truncate">{config.cryptoWalletAddress}</span>
-                  <button type="button" onClick={copyAddress} className="text-indigo-400 hover:text-indigo-200">
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Clipboard className="w-3.5 h-3.5" />}
+          )}
+
+          {activeTab === 'upi' && (
+            <form onSubmit={handleUpiSubmit} className="space-y-4">
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 flex flex-col items-center gap-3">
+                <img
+                  src={upiQrImageUrl}
+                  alt="Donation UPI QR"
+                  className="w-40 h-40 rounded-xl bg-white p-1.5 border border-slate-200"
+                />
+                <div className="flex items-center gap-2">
+                  <code className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-mono font-semibold text-slate-900">
+                    {payeeUpi}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => copyText(payeeUpi, 'upi')}
+                    className="h-7 px-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs text-slate-700 inline-flex items-center cursor-pointer"
+                  >
+                    {copiedKey === 'upi' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Clipboard className="w-3.5 h-3.5" />
+                    )}
                   </button>
                 </div>
-                <span className="text-[10px] text-slate-400 mt-1">{config.cryptoCurrencyName} Wallet Address</span>
+                <a
+                  href={upiUrl}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+                >
+                  <span>Open in UPI App</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
               </div>
 
               <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Your Name / Alias</label>
-                <input 
-                  type="text" 
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Your Name / Alias (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={upiName}
+                  onChange={(e) => setUpiName(e.target.value)}
+                  placeholder="e.g. John / Anonymous"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Contribution Amount (₹ INR)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="0.01"
+                  value={upiAmount}
+                  onChange={(e) => setUpiAmount(e.target.value)}
+                  placeholder="e.g. 50"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  12-Digit Transaction UTR / Ref ID
+                </label>
+                <input
+                  type="text"
+                  value={upiUtr}
+                  onChange={(e) => setUpiUtr(e.target.value)}
+                  placeholder="e.g. 627546785553"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying with Slice Gateway...</span>
+                  </>
+                ) : (
+                  <span>Verify &amp; Submit Donation</span>
+                )}
+              </button>
+            </form>
+          )}
+
+          {activeTab === 'crypto' && showCryptoTab && (
+            <form onSubmit={handleCryptoSubmit} className="space-y-4">
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 flex flex-col items-center gap-3">
+                {cryptoQrImageUrl && (
+                  <img
+                    src={cryptoQrImageUrl}
+                    alt="Crypto Wallet QR"
+                    className="w-40 h-40 rounded-xl bg-white p-1.5 border border-slate-200"
+                  />
+                )}
+                <div className="flex items-center gap-2 max-w-full">
+                  <code className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-mono text-slate-800 truncate max-w-[260px]">
+                    {config.cryptoWalletAddress}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => copyText(config.cryptoWalletAddress, 'crypto')}
+                    className="h-7 px-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs text-slate-700 inline-flex items-center shrink-0 cursor-pointer"
+                  >
+                    {copiedKey === 'crypto' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Clipboard className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+                <span className="text-xs text-slate-500">{config.cryptoCurrencyName} Wallet</span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Your Name / Alias
+                </label>
+                <input
+                  type="text"
                   value={cryptoName}
                   onChange={(e) => setCryptoName(e.target.value)}
-                  placeholder="e.g. Satoshi" 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-indigo-500"
+                  placeholder="e.g. Satoshi"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Amount ($ USD)</label>
-                <input 
-                  type="number" 
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Amount ($ USD)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="0.01"
                   value={cryptoAmount}
                   onChange={(e) => setCryptoAmount(e.target.value)}
-                  placeholder="e.g. 10" 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-white focus:outline-none focus:border-indigo-500"
+                  placeholder="e.g. 10"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Transaction Hash / TxID</label>
-                <input 
-                  type="text" 
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Transaction Hash / TxID
+                </label>
+                <input
+                  type="text"
                   value={cryptoUtr}
                   onChange={(e) => setCryptoUtr(e.target.value)}
-                  placeholder="Paste transaction hash here..." 
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
+                  placeholder="Paste transaction hash..."
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               </div>
 
-              <button 
-                type="submit" 
+              <button
+                type="submit"
                 disabled={loading}
-                className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white font-extrabold py-3 rounded-xl text-xs transition cursor-pointer"
+                className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
-                {loading ? 'Submitting...' : 'LOG CRYPTO DONATION'}
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Submitting...</span>
+                  </>
+                ) : (
+                  <span>Submit Crypto Donation</span>
+                )}
               </button>
             </form>
           )}

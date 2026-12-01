@@ -7,8 +7,6 @@ import {
   Setting,
   Statlog,
   PendingAction,
-  UsedTransaction,
-  Coupon,
   getCachedAppUrl,
 } from "./db.js";
 import {
@@ -34,15 +32,12 @@ export function getAppUrl(): string {
   return process.env.VITE_APP_URL || process.env.APP_URL || "https://ais-dev-7zposvri3knpwk5wp3qxma-68179712237.asia-southeast1.run.app";
 }
 
-// Global map to track user purchase/checkout state
+// Global map to track user checkout state (Super Subscription FamPay flow)
 const botShopStates = new Map<string, {
-  state: 'awaiting_credit_qty' | 'awaiting_utr' | 'awaiting_coupon';
-  type: 'sub' | 'credits' | 'super_sub';
-  productId: string; // tier ID or command name
+  state: 'awaiting_utr';
+  type: 'super_sub';
+  productId: string;
   amount: number;
-  creditsCount?: number;
-  couponCode?: string;
-  originalAmount?: number;
 }>();
 
 // Super Admin Telegram IDs
@@ -172,6 +167,7 @@ async function renderAdminUserProfile(user: any): Promise<{ text: string; markup
     `📊 *Status:* ${user.isBanned ? "🚫 BANNED" : "✅ ACTIVE"}\n` +
     `👑 *Role:* ${user.isAdmin ? "🛡️ Admin" : user.isPremium ? "⭐ VIP Member" : "Standard User"}\n` +
     `⏳ *VIP Expiry:* \`${expiryStr}\`\n` +
+    `💳 *INR Wallet Balance:* *₹${Number(user.inrBalance || 0).toFixed(2)}*\n` +
     `🪙 *ENC Coins Balance:* *${user.encCoins || 0}*\n` +
     `📈 *Total Interactions:* ${user.interactions || 0}\n` +
     `💬 *Started Bot in PM:* ${user.hasStartedBot ? "Yes" : "No"}\n` +
@@ -278,53 +274,132 @@ async function showAdminMainMenu(ctx: any) {
   }
 }
 
-// Slice Gateway Verification call logic
-async function verifySlicePayment(paymentId: string, amount: number) {
-  const cleanPaymentId = String(paymentId).trim();
-  if (!cleanPaymentId) return null;
-
-  try {
-    const res = await axios.get(`https://sliceapi.vercel.app/api/v1/verify?utr=${encodeURIComponent(cleanPaymentId)}`, { timeout: 15000 });
-    const data = res.data;
-    if (data && (data.success === true || data.status === "VERIFIED") && data.transaction) {
-      const txn = data.transaction;
-      const txnAmount = Number(txn.amount);
-      if (Math.abs(txnAmount - Number(amount)) < 1.0) {
-        return {
-          utr: String(txn.utr || txn.txnId || cleanPaymentId),
-          txn_id: String(txn.txnId || txn.utr || cleanPaymentId),
-          amount: txnAmount,
-          payer: txn.payer || ''
-        };
-      }
-    }
-  } catch (err: any) {
-    console.error("[Bot Slice Gateway verification error]", err?.message || err);
-  }
-  return null;
-}
-
-// Render root bot shop menu
+// Render Shop WebApp launcher (Main Bot uses WebApp instead of inbuilt button shop)
 async function showBotShopMenu(ctx: any) {
   const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  const botUsername = ctx.botInfo?.username || "bot";
+  const userId = String(ctx.from?.id || "");
+  const appUrl = getAppUrl();
+
   if (isGroup) {
     await ctx.reply(
-      `🛍️ *ENCORE XOSINT Bot Shop*\n\nPlease message me in PM to browse plans and purchase credits or subscriptions.`,
-      { parse_mode: "Markdown" }
+      `🛍️ *ENCORE XOSINT Storefront*\n\nOpen our Shop WebApp in private chat to browse subscriptions, buy command credits, or top up your INR Balance.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🛒 Open Shop in PM", url: `https://t.me/${botUsername}?start=shop` }]
+          ]
+        }
+      }
     ).catch(() => {});
     return;
   }
 
-  const messageText = `🛍️ *ENCORE XOSINT Bot Shop* 🛍️\n\n` +
-    `Welcome to our bot store! Upgrade your membership or purchase command credits for extended usage.\n\n` +
-    `💳 *Supported Payment Handle:* \`ionfwarush@slc\` (Slice UPI)\n\n` +
-    `Select an option below to proceed:`;
+  let inrBalance = 0;
+  try {
+    if (userId) {
+      const userDoc = await BotUser.findOne({ telegramId: userId }).select("inrBalance").lean();
+      inrBalance = Number((userDoc as any)?.inrBalance || 0);
+    }
+  } catch {}
+
+  const shopUrl = `${appUrl}/shop?userid=${userId}`;
+  const walletUrl = `${appUrl}/shop?userid=${userId}&tab=wallet`;
+
+  const messageText = `🛍️ *ENCORE XOSINT Storefront* 🛍️\n\n` +
+    `💳 *Your Wallet Balance:* *₹${inrBalance.toFixed(2)}*\n\n` +
+    `Open the Shop WebApp below to:\n` +
+    `• Browse Subscription Tiers & Command Credit Packs\n` +
+    `• Add INR to your Balance or pay directly at checkout\n` +
+    `• Track purchases & wallet transactions`;
 
   const keyboard = {
     inline_keyboard: [
-      [{ text: "👑 Premium Subscriptions", callback_data: "shop_sub_tier_menu" }],
-      [{ text: "⚡ Buy Command Credits", callback_data: "shop_credits_menu" }],
+      [{ text: "🛒 Open Shop WebApp", web_app: { url: shopUrl }, style: "success" } as any],
+      [{ text: "💰 Top Up INR Balance", web_app: { url: walletUrl } } as any],
       [{ text: "🔙 Back to Start", callback_data: "view_start" }]
+    ]
+  };
+
+  if (ctx.callbackQuery && ctx.callbackQuery.message) {
+    await ctx.editMessageText(messageText, { parse_mode: "Markdown", reply_markup: keyboard }).catch(() => {});
+  } else {
+    await ctx.reply(messageText, { parse_mode: "Markdown", reply_markup: keyboard }).catch(() => {});
+  }
+}
+
+// Render Wallet / INR Balance screen
+async function showBalanceMenu(ctx: any) {
+  const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  const botUsername = ctx.botInfo?.username || "bot";
+  const userId = String(ctx.from?.id || "");
+  const appUrl = getAppUrl();
+
+  if (isGroup) {
+    await ctx.reply(
+      `💰 *INR Wallet Balance*\n\nPlease open private chat to view your wallet balance, top up INR, or donate using your balance.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💰 Open Wallet in PM", url: `https://t.me/${botUsername}?start=balance` }]
+          ]
+        }
+      }
+    ).catch(() => {});
+    return;
+  }
+
+  if (!userId) return;
+
+  let userDoc = await BotUser.findOne({ telegramId: userId });
+  if (!userDoc) {
+    userDoc = await BotUser.create({
+      telegramId: userId,
+      firstName: ctx.from?.first_name || "User",
+      username: ctx.from?.username,
+      inrBalance: 0,
+    });
+  }
+
+  const balance = Number(userDoc.inrBalance || 0);
+  const walletHistory = Array.isArray(userDoc.walletHistory) ? [...userDoc.walletHistory] : [];
+  const recentTxns = walletHistory
+    .sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    .slice(0, 4);
+
+  let ledgerText = "";
+  if (recentTxns.length > 0) {
+    ledgerText = `\n🧾 *Recent Wallet Activity:*\n`;
+    recentTxns.forEach((tx: any) => {
+      const sign = tx.type === "deposit" || tx.type === "refund" ? "+" : "-";
+      const dateStr = tx.date ? new Date(tx.date).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }) : "";
+      ledgerText += `• ${sign}₹${Number(tx.amount || 0).toFixed(2)} — ${tx.description || tx.type} (${dateStr})\n`;
+    });
+  }
+
+  const walletUrl = `${appUrl}/shop?userid=${userId}&tab=wallet`;
+  const shopUrl = `${appUrl}/shop?userid=${userId}`;
+  const donateUrl = `${appUrl}/donate?userid=${userId}`;
+
+  const messageText = `💰 *Your INR Wallet Balance* 💰\n\n` +
+    `💳 *Available Balance:* *₹${balance.toFixed(2)}*\n` +
+    `🪙 *ENC Coins:* ${userDoc.encCoins || 0}\n\n` +
+    `Use your INR Balance to buy Shop subscriptions & command credits instantly (no UTR wait at checkout) or support our community via donations.` +
+    `${ledgerText}`;
+
+  const keyboard = {
+    inline_keyboard: [
+      [{ text: "➕ Add INR Balance (Top Up)", web_app: { url: walletUrl }, style: "success" } as any],
+      [
+        { text: "🛒 Open Shop", web_app: { url: shopUrl } } as any,
+        { text: "❤️ Donate via Balance", web_app: { url: donateUrl } } as any,
+      ],
+      [
+        { text: "👤 My Profile", callback_data: "view_profile" },
+        { text: "🔙 Back to Start", callback_data: "view_start" },
+      ]
     ]
   };
 
@@ -434,274 +509,12 @@ async function showSuperSubCheckout(ctx: any) {
   }
 }
 
-// Bot Subscription Checkout QR and parameters builder
-async function generateSubCheckoutMessage(ctx: any, userId: string, matchedTier: any, amount: number, couponCode?: string) {
-  botShopStates.set(userId, {
-    state: 'awaiting_utr',
-    type: 'sub',
-    productId: matchedTier.id,
-    amount: amount,
-    couponCode: couponCode
-  });
-
-  const cleanName = `${matchedTier.name} Subscription`.replace(/[^a-zA-Z0-9]/g, ' ');
-  const upiString = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Shop&am=${amount}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
-  const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
-
-  let couponText = "";
-  if (couponCode) {
-    couponText = `🎉 *Coupon Code Applied:* \`${couponCode}\`\n`;
-  }
-
-  const captionText = `🎫 *Subscription Checkout: ${matchedTier.name}*\n\n` +
-    couponText +
-    `💰 *Payable Amount:* ₹${amount} / month\n\n` +
-    `Please scan the QR code above to pay. After paying, send me the *UTR / Transaction ID* (Fampay/PhonePe/GPay) to instantly verify your purchase:\n\n` +
-    `Press cancel to terminate checkout:`;
-
-  try {
-    await ctx.replyWithPhoto({ url: qrCodeUrl }, {
-      caption: captionText,
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-  } catch (err: any) {
-    console.warn("replyWithPhoto failed, sending text fallback", err.message);
-    await ctx.reply(captionText + `\n\n🖼️ [Payment QR Code](${qrCodeUrl})`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-  }
-}
-
-// Logic to handle Coupon code text input
-async function handleCouponInput(ctx: any, userId: string, text: string) {
-  const stateData = botShopStates.get(userId);
-  if (!stateData || stateData.state !== 'awaiting_coupon') return;
-
-  const codeEntered = text.trim().toUpperCase();
-  if (text.startsWith("/")) {
-    if (text === "/cancel" || text === "/shop" || text === "/start") {
-      botShopStates.delete(userId);
-      await ctx.reply("❌ Coupon entry canceled. Session terminated.");
-    } else {
-      await ctx.reply("⚠️ Invalid promo code. Send a code (letters & numbers) or click skip coupon to continue.");
-    }
-    return;
-  }
-
-  const coupon = await Coupon.findOne({ code: codeEntered });
-  const tierId = stateData.productId;
-
-  const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-  const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-  let matchedTier = tiers.find((t: any) => t.id === tierId);
-
-  if (!matchedTier && tierId === 'premium') {
-    const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
-    const shopSettings = shopSettingsSetting?.value || {};
-    matchedTier = {
-      id: 'premium',
-      name: 'Bot Paid Subscription',
-      price: shopSettings.premiumMonthlyPrice || 80,
-      discountPercent: shopSettings.premiumDiscountPercent || 15,
-      commands: [],
-    };
-  }
-
-  if (!matchedTier) {
-    botShopStates.delete(userId);
-    await ctx.reply("❌ Error: Plan details could not be found. Checkout canceled.");
-    return;
-  }
-
-  if (!coupon) {
-    await ctx.reply(`❌ *Invalid Coupon Code*\n\nWe couldn't find details for \`${codeEntered}\`.\n\nPlease type correctly, or click *Skip Coupon* below to checkout without a coupon code:`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "⏭️ Skip Coupon", callback_data: "shop_skip_coupon" }],
-          [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-    return;
-  }
-
-  if (!coupon.isActive) {
-    await ctx.reply(`❌ *Coupon Inactive*\n\nThe promo code \`${codeEntered}\` has been deactivated.\n\nPlease try another code or click *Skip Coupon*:`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "⏭️ Skip Coupon", callback_data: "shop_skip_coupon" }],
-          [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-    return;
-  }
-
-  if (coupon.usedCount >= coupon.maxUses) {
-    await ctx.reply(`❌ *Coupon Exhausted / Used Max Times*\n\nThe code \`${codeEntered}\` has already been fully redeemed.\n\nPlease try another code or click *Skip Coupon*:`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "⏭️ Skip Coupon", callback_data: "shop_skip_coupon" }],
-          [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-    return;
-  }
-
-  if (coupon.tierId !== 'all' && coupon.tierId !== tierId) {
-    await ctx.reply(`❌ *Applicability Failure*\n\nThe promo code \`${codeEntered}\` is not valid for *${matchedTier.name}*.\n\nPlease try another code or click *Skip Coupon*:`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "⏭️ Skip Coupon", callback_data: "shop_skip_coupon" }],
-          [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-    return;
-  }
-
-  // Calculate discounted rate
-  const original = stateData.originalAmount ?? matchedTier.price;
-  const valDiscount = (original * coupon.discountPercent) / 100;
-  const discountedRate = Math.round((original - valDiscount) * 100) / 100;
-
-  // Generate checkout QR with discounted price
-  await generateSubCheckoutMessage(ctx, userId, matchedTier, discountedRate, coupon.code);
-}
-
-// Logic to handle credit purchase count input
-async function handleCreditsQtyInput(ctx: any, userId: string, text: string) {
-  const stateData = botShopStates.get(userId);
-  if (!stateData || stateData.state !== 'awaiting_credit_qty' || stateData.type !== 'credits') return;
-
-  const qty = parseInt(text);
-  if (isNaN(qty) || qty <= 0) {
-    await ctx.reply("⚠️ *Invalid Quantity*\n\nPlease enter a valid positive integer number of credits (e.g. 50).");
-    return;
-  }
-
-  // Fetch command detail
-  const cmd = await Command.findOne({ command: stateData.productId });
-  if (!cmd) {
-    botShopStates.delete(userId);
-    await ctx.reply("❌ This command credits package no longer exists in shop. Checkout canceled.");
-    return;
-  }
-
-  const minLimit = cmd.minPurchaseCredits || 10;
-  if (qty < minLimit) {
-    await ctx.reply(`⚠️ *Quantity too low*\n\nThe minimum purchase amount for this command is *${minLimit} credits*. Please try entering a higher number:`, {
-      reply_markup: {
-        inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-      }
-    });
-    return;
-  }
-
-  // Cost calculation
-  const pricePer = cmd.pricePerCredit || 0.5;
-  const basePrice = qty * pricePer;
-
-  // Check VIP premium discount
-  const user = await BotUser.findOne({ telegramId: userId });
-  let finalPrice = basePrice;
-  let discountPercent = 0;
-  let hasDiscount = false;
-
-  if (user && user.isPremium) {
-    // Calculate discount
-    const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-    const subscriptionTiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-    const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
-    const shopSettings = shopSettingsSetting?.value || {};
-
-    if (isActiveSuperSubscriber(user)) {
-      discountPercent = Math.max(shopSettings.premiumDiscountPercent || 0, 25);
-    } else if (user.premiumTier) {
-      const matchedTier = subscriptionTiers.find((t: any) => t.id === user.premiumTier);
-      discountPercent = matchedTier ? (matchedTier.discountPercent ?? (shopSettings.premiumDiscountPercent || 0)) : (shopSettings.premiumDiscountPercent || 0);
-    } else {
-      discountPercent = shopSettings.premiumDiscountPercent || 0;
-    }
-
-    if (discountPercent > 0) {
-      const discountAmount = (basePrice * discountPercent) / 100;
-      finalPrice = Math.round((basePrice - discountAmount) * 100) / 100;
-      hasDiscount = true;
-    }
-  }
-
-  // Update state to await UTR
-  botShopStates.set(userId, {
-    state: 'awaiting_utr',
-    type: 'credits',
-    productId: cmd.command,
-    amount: finalPrice,
-    creditsCount: qty
-  });
-
-  // Construct standard UPI payment URL
-  const cleanName = `${qty} credits for ${cmd.command}`.replace(/[^a-zA-Z0-9]/g, ' ');
-  const upiString = `upi://pay?pa=ionfwarush@slc&pn=ENCORE_XOSINT_Shop&am=${finalPrice}&cu=INR&tn=${encodeURIComponent(`XOSINT ${cleanName}`)}`;
-  const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiString)}`;
-
-  let discountInfo = "";
-  if (hasDiscount && discountPercent > 0) {
-    discountInfo = `🔥 *VIP Discount:* Flat ${discountPercent}% OFF applied!\n(Original Price: ₹${basePrice.toFixed(2)})\n\n`;
-  }
-
-  const captionText = `⚡ *Checkout: Credits for ${cmd.command}*\n\n` +
-    `📥 *Quantity:* ${qty} Credits\n` +
-    `💰 *Payable Amount:* ₹${finalPrice}\n\n` +
-    discountInfo +
-    `Please scan the QR code above to pay. After paying, send me the *UTR / Transaction ID* here to verify.`;
-
-  try {
-    await ctx.replyWithPhoto({ url: qrCodeUrl }, {
-      caption: captionText,
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-  } catch (err: any) {
-    console.warn("replyWithPhoto failed, sending text fallback", err.message);
-    await ctx.reply(captionText + `\n\n🖼️ [Payment QR Code](${qrCodeUrl})`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
-  }
-}
-
-// Logic to hand verification input (Transaction ID / UTR check)
+// Logic to handle FamPay UTR / Transaction ID input for Super Subscription checkout
 async function handleUtrVerificationInput(ctx: any, userId: string, text: string) {
   const stateData = botShopStates.get(userId);
   if (!stateData || stateData.state !== 'awaiting_utr') return;
 
   const paymentId = text.trim();
-  const amount = stateData.amount;
-  const productId = stateData.productId;
 
   if (stateData.type === 'super_sub') {
     const waitMsg = await ctx.reply("🔍 *Verifying FamPay payment transaction...* Please wait up to 15 seconds...", {
@@ -777,209 +590,6 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
       } as any);
       return;
     }
-  }
-
-  const waitMsg = await ctx.reply("🔍 *Verifying payment transaction...* Please wait up to 10 seconds...", { parse_mode: "Markdown" });
-
-  try {
-    // 1. Double spend protection
-    const spentTxn = await UsedTransaction.findOne({ transactionId: paymentId });
-    if (spentTxn) {
-      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-      await ctx.reply("⚠️ *Already Used*\n\nThis transaction/UTR ID has already been verified and used in our shop before. Please check again or click below to cancel:", {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
-      });
-      return;
-    }
-
-    // 2. Fetch from Slice Gateway API
-    let foundTxn = await verifySlicePayment(paymentId, amount);
-
-    if (!foundTxn) {
-      try {
-        const isSubscription = stateData.type === 'sub';
-        const userDoc = await BotUser.findOne({ telegramId: userId });
-        if (userDoc) {
-          userDoc.purchaseHistory.push({
-            productId,
-            productName: isSubscription ? `${productId} Subscription` : `Credits for ${productId}`,
-            price: Number(amount),
-            transactionId: paymentId,
-            utr: paymentId,
-            date: new Date(),
-            status: 'Failed'
-          });
-          await userDoc.save();
-        }
-      } catch (logErr) {
-        console.error("Failed to log failed txn in bot.ts:", logErr);
-      }
-
-      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-      await ctx.reply(`⚠️ *Transaction Not Found*\n\nPayment transaction was not found on Slice Gateway or the amount does not match *₹${amount}*.\n\nMake sure:\n- Payment was completed successfully to \`ionfwarush@slc\`.\n- You entered the correct 12-digit UTR.\n- You paid the exact amount: *₹${amount}*\n\nPlease respond with the correct UTR, or click cancel:`, {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-          ]
-        }
-      });
-      return;
-    }
-
-    const finalUtr = foundTxn.utr || paymentId;
-    const finalTxnId = foundTxn.txn_id || paymentId;
-
-    // Double check found details
-    const doubleSpentCheckUtr = await UsedTransaction.findOne({ transactionId: finalUtr });
-    const doubleSpentCheckTxn = await UsedTransaction.findOne({ transactionId: finalTxnId });
-    if (doubleSpentCheckUtr || doubleSpentCheckTxn) {
-      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-      await ctx.reply("⚠️ *Already Spent*\n\nThis payment transaction was already applied/credited for another purchase. Checkout canceled.", {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]]
-        }
-      });
-      return;
-    }
-
-    // 3. Mark Spent
-    if (finalUtr) {
-      await UsedTransaction.create({ transactionId: finalUtr, telegramId: userId, amount: Number(amount), type: productId });
-    }
-    if (finalTxnId && finalTxnId !== finalUtr) {
-      await UsedTransaction.create({ transactionId: finalTxnId, telegramId: userId, amount: Number(amount), type: productId });
-    }
-
-    // 4. Update core user profile
-    const userDoc = await BotUser.findOne({ telegramId: userId });
-    if (!userDoc) {
-      await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-      await ctx.reply("❌ Error: Your user profile does not exist in our database. Please run /start and try again.");
-      botShopStates.delete(userId);
-      return;
-    }
-
-    let finalProductName = '';
-    const isSubscription = stateData.type === 'sub';
-
-    if (isSubscription) {
-      userDoc.isPremium = true;
-      userDoc.premiumTier = productId;
-      
-      const currentExpiry = userDoc.premiumExpiresAt ? new Date(userDoc.premiumExpiresAt).getTime() : Date.now();
-      const baseTime = currentExpiry > Date.now() ? currentExpiry : Date.now();
-      userDoc.premiumExpiresAt = new Date(baseTime + 30 * 24 * 60 * 60 * 1000);
-
-      // Fetch credits bonuses
-      let tierName = 'Premium Membership';
-      const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-      if (tiersSetting && Array.isArray(tiersSetting.value)) {
-        const matched = tiersSetting.value.find((t: any) => t.id === productId);
-        if (matched) {
-          tierName = `${matched.name} Subscription`;
-          if (Array.isArray(matched.commands)) {
-            if (!userDoc.commonCredits) {
-              userDoc.commonCredits = new Map();
-            }
-            for (const cmdConfig of matched.commands) {
-              const bonusCredits = Number(cmdConfig.bonusCommonCredits || 0);
-              if (cmdConfig.command && bonusCredits > 0) {
-                const currentCommon = userDoc.commonCredits.get(cmdConfig.command) || 0;
-                userDoc.commonCredits.set(cmdConfig.command, currentCommon + bonusCredits);
-              }
-            }
-          }
-        }
-      }
-      finalProductName = tierName;
-    } else {
-      // Command credits
-      const creditsCount = stateData.creditsCount || 10;
-      if (!userDoc.commonCredits) {
-        userDoc.commonCredits = new Map();
-      }
-      const currentCommon = userDoc.commonCredits.get(productId) || 0;
-      userDoc.commonCredits.set(productId, currentCommon + creditsCount);
-      finalProductName = `${creditsCount} Credits for ${productId}`;
-    }
-
-    if (stateData.couponCode) {
-      try {
-        const coupon = await Coupon.findOne({ code: stateData.couponCode.toUpperCase() });
-        if (coupon) {
-          coupon.usedCount = (coupon.usedCount || 0) + 1;
-          await coupon.save();
-          finalProductName = `${finalProductName} (Coupon: ${coupon.code} -${coupon.discountPercent}%)`;
-        }
-      } catch (couponErr) {
-        console.error("Failed to increment coupon usedCount in bot.ts:", couponErr);
-      }
-    }
-
-    // Save purchase to history
-    userDoc.purchaseHistory.push({
-      productId,
-      productName: finalProductName,
-      price: Number(amount),
-      transactionId: finalTxnId,
-      utr: finalUtr,
-      date: new Date(),
-      status: 'Success'
-    });
-
-    userDoc.markModified('commonCredits');
-    await userDoc.save();
-
-    // 5. Clear state & Show Celebratory Success Message
-    botShopStates.delete(userId);
-    await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-
-    const displayProductName = finalProductName || (productId === 'premium' ? '👑 Premium Subscription (Monthly)' : `💎 ${stateData.creditsCount || 10} Common Credits for ${productId}`);
-    
-    let subPerksInfo = "";
-    if (isSubscription) {
-      const expiryDate = userDoc.premiumExpiresAt ? new Date(userDoc.premiumExpiresAt) : null;
-      const expiryStr = expiryDate 
-        ? expiryDate.toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
-        : "Unlimited";
-      subPerksInfo = `\n⏳ *Premium Expiry:* ${expiryStr}\n🚀 *Benefits:* Daily query quota limit bypassed + Special member privileges!`;
-    } else {
-      const currentBal = userDoc.commonCredits ? userDoc.commonCredits.get(productId) || 0 : 0;
-      subPerksInfo = `\n🔋 *New Balance for ${productId}:* ${currentBal} Credits`;
-    }
-
-    const celebrationText = 
-      `🎉 *Payment Verified successfully!* 🎉\n\n` +
-      `Thank you! Your purchase has been activated:\n\n` +
-      `📦 *Item:* ${displayProductName}\n` +
-      `💰 *Price:* ₹${amount}\n` +
-      `🆔 *Txn ID:* \`${finalTxnId}\`\n` +
-      `💳 *UTR:* \`${finalUtr}\`${subPerksInfo}\n\n` +
-      `✨ *You are ready to rock!* Enjoy your enhanced features.`;
-
-    await ctx.reply(celebrationText, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [[{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]]
-      }
-    });
-
-  } catch (err: any) {
-    console.error("UTR verification exception:", err);
-    await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-    await ctx.reply(`❌ *Verification Service Error*\n\n${err.message || 'An error occurred during verification.'}\n\nPlease retry sending your Transaction ID / UTR or click cancel below:`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]
-        ]
-      }
-    });
   }
 }
 
@@ -1815,6 +1425,7 @@ export async function initializeBot() {
           : "Unlimited";
         profileText += `⏳ *Subscription Expiry:* \`${expiryStr}\`\n`;
       }
+      profileText += `💳 *INR Wallet Balance:* ₹${Number(userDoc.inrBalance || 0).toFixed(2)}\n`;
       profileText += `💰 *ENC Coins:* ${userDoc.encCoins || 0}\n\n`;
 
       profileText += `👥 *Personal Group Credits (Daily)*\n`;
@@ -1854,7 +1465,14 @@ export async function initializeBot() {
 
       const replyMarkup = {
         inline_keyboard: [
-          [earnButton as any],
+          [
+            {
+              text: `💰 Balance: ₹${Number(userDoc.inrBalance || 0).toFixed(2)}`,
+              callback_data: "view_balance",
+              style: "primary",
+            } as any,
+            earnButton as any,
+          ],
           [
             {
               text: "➕ Add Bot to Group",
@@ -2017,17 +1635,24 @@ export async function initializeBot() {
         ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
       if (!isGroup) {
         const appUrl = getAppUrl();
+        const userId = String(ctx.from?.id || "");
+        const shopUrl = `${appUrl}/shop?userid=${userId}`;
+        const massRunUrl = `${appUrl}/mass-run?userid=${userId}`;
         const isAdminUser = isBotSuperAdmin(ctx.from?.id);
         const buttons: any[] = [
-          [{ text: "👤 My Profile", callback_data: "view_profile", style: "success" } as any],
-          [{ text: "🤖 MAKE YOUR OWN BOT", web_app: { url: `${appUrl}/mirrors` } } as any],
-          [{ text: "🛍️ Bot Shop (New)", callback_data: "view_shop", style: "success" } as any],
+          [{ text: "🤖 MAKE YOUR OWN BOT", web_app: { url: `${appUrl}/mirrors?userid=${userId}` } } as any],
+          [{ text: "🔎 MASS SEARCH", web_app: { url: massRunUrl } } as any],
+          [
+            { text: "👤 My Profile", callback_data: "view_profile", style: "success" } as any,
+            { text: "💰 Balance", callback_data: "view_balance", style: "primary" } as any,
+          ],
+          [{ text: "🛒 Open Shop WebApp", web_app: { url: shopUrl }, style: "success" } as any],
           [{ text: "ℹ️ Help Center", callback_data: "view_help", style: "primary" } as any],
         ];
 
         // Insert Admin Panel button visible ONLY to the two super admins
         if (isAdminUser) {
-          buttons.splice(2, 0, [{ text: "👑 Admin Panel", callback_data: "admin_main_menu" } as any]);
+          buttons.splice(3, 0, [{ text: "👑 Admin Panel", callback_data: "admin_main_menu" } as any]);
         }
 
         const markup = {
@@ -2055,7 +1680,15 @@ export async function initializeBot() {
     }
   });
 
-  bot.action("view_shop", showBotShopMenu);
+  bot.action("view_balance", async (ctx) => {
+    await showBalanceMenu(ctx);
+    if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
+  });
+
+  bot.action("view_shop", async (ctx) => {
+    await showBotShopMenu(ctx);
+    if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
+  });
 
   bot.action("checkout_super_sub", async (ctx) => {
     try {
@@ -2075,289 +1708,17 @@ export async function initializeBot() {
     }
   });
 
-  bot.action("shop_sub_tier_menu", async (ctx) => {
-    try {
-      const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-      const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-      
-      let buttons: any[] = [];
-      if (tiers.length > 0) {
-        buttons = tiers.map((t: any) => [
-          { text: `👑 ${t.name} — ₹${t.price}/mo`, callback_data: `shop_sub_details:${t.id}` }
-        ]);
-      } else {
-        buttons.push([
-          { text: "👑 Premium VIP Subscription — ₹80/mo", callback_data: "shop_sub_details:premium" }
-        ]);
-      }
-      buttons.push([{ text: "🔙 Back to Shop", callback_data: "view_shop" }]);
-
-      const messageText = `👑 *Subscription Plans* 👑\n\nChoose a plan to view details and upgrade:`;
-
-      await ctx.editMessageText(messageText, {
-        parse_mode: "Markdown",
-        reply_markup: { inline_keyboard: buttons }
-      }).catch(() => {});
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (err) {
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    }
-  });
-
-  bot.action(/^shop_sub_details:(.+)$/, async (ctx) => {
-    try {
-      const tierId = ctx.match[1];
-      const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-      const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-      
-      let matchedTier = tiers.find((t: any) => t.id === tierId);
-      
-      if (!matchedTier && tierId === 'premium') {
-        const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
-        const shopSettings = shopSettingsSetting?.value || {};
-        matchedTier = {
-          id: 'premium',
-          name: 'Bot Paid Subscription',
-          price: shopSettings.premiumMonthlyPrice || 80,
-          discountPercent: shopSettings.premiumDiscountPercent || 15,
-          commands: [],
-        };
-      }
-
-      if (!matchedTier) {
-        await ctx.answerCbQuery("Subscription tier not found.").catch(() => ({}));
-        return;
-      }
-
-      let perksText = "";
-      if (Array.isArray(matchedTier.commands) && matchedTier.commands.length > 0) {
-        perksText = "\n🎁 *Additional bonus credits granted with this plan:*\n";
-        matchedTier.commands.forEach((tc: any) => {
-          if (tc.bonusCommonCredits > 0) {
-            perksText += `• *+${tc.bonusCommonCredits}* common credits for \`${tc.command}\`\n`;
-          }
-        });
-      }
-
-      let messageText = `👑 *${matchedTier.name}* 👑\n\n` +
-        `💰 *Subscription billing rate:* ₹${matchedTier.price} per month\n` +
-        `🔥 *VIP Discount:* Flat *${matchedTier.discountPercent}% OFF* on all separate command credit packages!\n` +
-        perksText +
-        `\n*Membership Benefits:*\n` +
-        `• Bypasses all chat rate quotas.\n` +
-        `• Grants access to run high-speed API search commands on private chats.\n` +
-        `• Unlocks special status branding on your profile.\n\n` +
-        `Would you like to subscribe to this plan?`;
-
-      await ctx.editMessageText(messageText, {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: "💳 BUY NOW", callback_data: `shop_sub_buy:${matchedTier.id}` },
-              { text: "🔙 BACK", callback_data: "shop_sub_tier_menu" }
-            ]
-          ]
-        }
-      }).catch(() => {});
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (e: any) {
-      console.error(e);
-      if (ctx.callbackQuery) await ctx.answerCbQuery("Error loading details").catch(() => ({}));
-    }
-  });
-
-  bot.action(/^shop_sub_buy:(.+)$/, async (ctx) => {
-    try {
-      const tierId = ctx.match[1];
-      const userId = String(ctx.from?.id);
-
-      const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-      const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-      let matchedTier = tiers.find((t: any) => t.id === tierId);
-
-      if (!matchedTier && tierId === 'premium') {
-        const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
-        const shopSettings = shopSettingsSetting?.value || {};
-        matchedTier = {
-          id: 'premium',
-          name: 'Bot Paid Subscription',
-          price: shopSettings.premiumMonthlyPrice || 80,
-          discountPercent: shopSettings.premiumDiscountPercent || 15,
-          commands: [],
-        };
-      }
-
-      if (!matchedTier) {
-        await ctx.answerCbQuery("Plan not found.").catch(() => ({}));
-        return;
-      }
-
-      const originalAmount = matchedTier.price;
-
-      // Set state to awaiting Coupon input
-      botShopStates.set(userId, {
-        state: 'awaiting_coupon',
-        type: 'sub',
-        productId: matchedTier.id,
-        amount: originalAmount,
-        originalAmount: originalAmount
-      });
-
-      const promptText = `🎫 *Subscription Checkout: ${matchedTier.name}*\n\n` +
-        `💰 *Original Price:* ₹${originalAmount}\n\n` +
-        `Do you have a *promo code / coupon code* for a discount?\n\n` +
-        `👉 If yes, please **type and send the coupon code** right now in chat (e.g. *WELCOME50*).\n` +
-        `👉 If no, please click *Skip Coupon* below to proceed directly with original pricing.`;
-
-      if (ctx.callbackQuery && ctx.callbackQuery.message) {
-        await ctx.telegram.deleteMessage(ctx.chat.id, ctx.callbackQuery.message.message_id).catch(() => {});
-      }
-
-      await ctx.reply(promptText, {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "⏭️ Skip Coupon", callback_data: "shop_skip_coupon" }],
-            [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-          ]
-        }
-      });
-
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (e: any) {
-      console.error(e);
-      if (ctx.callbackQuery) await ctx.answerCbQuery("Error initiating checkout").catch(() => ({}));
-    }
-  });
-
-  bot.action("shop_skip_coupon", async (ctx) => {
-    try {
-      const userId = String(ctx.from?.id);
-      const stateData = botShopStates.get(userId);
-
-      if (!stateData || stateData.state !== 'awaiting_coupon') {
-        await ctx.answerCbQuery("Checkout expired or invalid session.").catch(() => ({}));
-        return;
-      }
-
-      // Load original plan price & details
-      const tierId = stateData.productId;
-      const tiersSetting = await Setting.findOne({ key: 'subscriptionTiers' });
-      const tiers = (tiersSetting && Array.isArray(tiersSetting.value)) ? tiersSetting.value : [];
-      let matchedTier = tiers.find((t: any) => t.id === tierId);
-
-      if (!matchedTier && tierId === 'premium') {
-        const shopSettingsSetting = await Setting.findOne({ key: 'shopSettings' });
-        const shopSettings = shopSettingsSetting?.value || {};
-        matchedTier = {
-          id: 'premium',
-          name: 'Bot Paid Subscription',
-          price: shopSettings.premiumMonthlyPrice || 80,
-          discountPercent: shopSettings.premiumDiscountPercent || 15,
-          commands: [],
-        };
-      }
-
-      if (!matchedTier) {
-        await ctx.reply("❌ Error: Subscription tier not found.");
-        botShopStates.delete(userId);
-        return;
-      }
-
-      if (ctx.callbackQuery && ctx.callbackQuery.message) {
-        await ctx.telegram.deleteMessage(ctx.chat.id, ctx.callbackQuery.message.message_id).catch(() => {});
-      }
-
-      // Generate checkout without coupon
-      await generateSubCheckoutMessage(ctx, userId, matchedTier, stateData.originalAmount || matchedTier.price);
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (err) {
-      console.error(err);
-      if (ctx.callbackQuery) await ctx.answerCbQuery("Checkout error").catch(() => ({}));
-    }
-  });
-
-  bot.action("shop_credits_menu", async (ctx) => {
-    try {
-      const commands = await Command.find({ pricePerCredit: { $gt: 0 } });
-      
-      let buttons: any[] = [];
-      if (commands.length > 0) {
-        buttons = commands.map((cmd: any) => [
-          { text: `⚡ ${cmd.command} (₹${cmd.pricePerCredit}/credit)`, callback_data: `shop_credit_details:${cmd.command}` }
-        ]);
-      } else {
-        const defaultCmds = await Command.find().limit(10);
-        buttons = defaultCmds.map((cmd: any) => [
-          { text: `⚡ ${cmd.command}`, callback_data: `shop_credit_details:${cmd.command}` }
-        ]);
-      }
-      buttons.push([{ text: "🔙 Back to Shop", callback_data: "view_shop" }]);
-
-      const messageText = `⚡ *Buy Command Credits* ⚡\n\nSelect a command pack to purchase daily credits:`;
-
-      await ctx.editMessageText(messageText, {
-        parse_mode: "Markdown",
-        reply_markup: { inline_keyboard: buttons }
-      }).catch(() => {});
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (err) {
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    }
-  });
-
-  bot.action(/^shop_credit_details:(.+)$/, async (ctx) => {
-    try {
-      const cmdName = ctx.match[1];
-      const cmd = await Command.findOne({ command: cmdName });
-
-      if (!cmd) {
-        await ctx.answerCbQuery("Command pack not found.").catch(() => ({}));
-        return;
-      }
-
-      const minLimit = cmd.minPurchaseCredits || 10;
-      const pricePer = cmd.pricePerCredit || 0.5;
-
-      let messageText = `⚡ *Credits Pack Details for ${cmd.command}* ⚡\n\n` +
-        `📝 *Usage:* ${cmd.description || 'Allows running API lookup queries'}\n` +
-        `💰 *Standard Rate:* ₹${pricePer} / Credit\n` +
-        `📥 *Minimum Order Limit:* ${minLimit} Credits\n\n` +
-        `Please send me the **number of credits** you want to buy. It must be at least *${minLimit}*:\n` +
-        `_(Type any positive integer number and click send)_`;
-
-      const userId = String(ctx.from?.id);
-      botShopStates.set(userId, {
-        state: 'awaiting_credit_qty',
-        type: 'credits',
-        productId: cmd.command,
-        amount: 0
-      });
-
-      await ctx.editMessageText(messageText, {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "❌ Cancel", callback_data: "shop_cancel_payment" }]
-          ]
-        }
-      }).catch(() => {});
-      if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
-    } catch (e: any) {
-      console.error(e);
-      if (ctx.callbackQuery) await ctx.answerCbQuery("Error loading package details").catch(() => ({}));
-    }
-  });
-
   bot.action("shop_cancel_payment", async (ctx) => {
     const userId = String(ctx.from?.id);
     botShopStates.delete(userId);
     if (ctx.callbackQuery && ctx.callbackQuery.message) {
       await ctx.telegram.deleteMessage(ctx.chat.id, ctx.callbackQuery.message.message_id).catch(() => {});
     }
-    await ctx.reply("❌ Payment checkout canceled. Returning to shop menu...");
-    await showBotShopMenu(ctx);
+    await ctx.reply("❌ Checkout canceled.", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]]
+      }
+    }).catch(() => {});
     if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => ({}));
   });
 
@@ -3549,31 +2910,23 @@ export async function initializeBot() {
         }
       }
 
-      // Check active checkout/payment state
+      // Check active checkout/payment state (Super Subscription FamPay flow)
       const userState = botShopStates.get(userId);
-      if (userState) {
-        if (userState.state === 'awaiting_credit_qty') {
-          await handleCreditsQtyInput(ctx, userId, text);
-          return;
-        } else if (userState.state === 'awaiting_coupon') {
-          await handleCouponInput(ctx, userId, text);
-          return;
-        } else if (userState.state === 'awaiting_utr') {
-          if (text.startsWith("/")) {
-            if (text === "/shop" || text === "/start" || text === "/cancel") {
-              botShopStates.delete(userId);
-              if (text === "/cancel") {
-                await ctx.reply("❌ Payment checkout canceled. You can open the shop again using /shop.");
-                return;
-              }
-            } else {
-              await ctx.reply("⚠️ You have a pending payment checkout. Please send your payment UTR / Transaction ID or cancel it using the Cancel button or typing /cancel.");
+      if (userState && userState.state === 'awaiting_utr') {
+        if (text.startsWith("/")) {
+          if (text === "/shop" || text === "/start" || text === "/cancel" || text === "/balance") {
+            botShopStates.delete(userId);
+            if (text === "/cancel") {
+              await ctx.reply("❌ Checkout canceled.");
               return;
             }
           } else {
-            await handleUtrVerificationInput(ctx, userId, text);
+            await ctx.reply("⚠️ You have a pending Super Subscription checkout. Please send your payment UTR / FamPay Transaction ID or cancel it using /cancel.");
             return;
           }
+        } else {
+          await handleUtrVerificationInput(ctx, userId, text);
+          return;
         }
       }
 
@@ -3629,28 +2982,12 @@ export async function initializeBot() {
             return;
           }
 
-          if (param && param.startsWith("shop")) {
-            const appUrl = getAppUrl();
-            const shopUrl = `${appUrl}/shop?userid=${ctx.from?.id || ""}`;
+          if (param && (param.startsWith("balance") || param.startsWith("deposit") || param.startsWith("wallet"))) {
+            return showBalanceMenu(ctx);
+          }
 
-            await ctx.reply(
-              "🛍️ *ENCORE XOSINT Shop* 🛍️\n\nClick the button below to open the shop and unlock premium access or custom command credits packs!",
-              {
-                ...replyOptions,
-                reply_markup: {
-                  inline_keyboard: [
-                    [
-                      {
-                        text: "🛒 Open Shop WebApp",
-                        web_app: { url: shopUrl },
-                        style: "success",
-                      } as any,
-                    ],
-                  ],
-                },
-              },
-            );
-            return;
+          if (param && param.startsWith("shop")) {
+            return showBotShopMenu(ctx);
           }
 
           if (param && param.startsWith("mirrors")) {
@@ -3678,8 +3015,10 @@ export async function initializeBot() {
           }
 
           const appUrl = getAppUrl();
-          const mirrorsUrl = `${appUrl}/mirrors?userid=${ctx.from?.id || ""}`;
-          const massRunUrl = `${appUrl}/mass-run?userid=${ctx.from?.id || ""}`;
+          const uid = ctx.from?.id || "";
+          const mirrorsUrl = `${appUrl}/mirrors?userid=${uid}`;
+          const massRunUrl = `${appUrl}/mass-run?userid=${uid}`;
+          const shopUrl = `${appUrl}/shop?userid=${uid}`;
           const isAdminUser = isBotSuperAdmin(ctx.from?.id);
 
           const menuButtons: any[] = [
@@ -3701,11 +3040,16 @@ export async function initializeBot() {
                 callback_data: "view_profile",
                 style: "success",
               } as any,
+              {
+                text: "💰 Balance",
+                callback_data: "view_balance",
+                style: "primary",
+              } as any,
             ],
             [
               {
-                text: "🛍️ Bot Shop (New)",
-                callback_data: "view_shop",
+                text: "🛒 Open Shop WebApp",
+                web_app: { url: shopUrl },
                 style: "success",
               } as any,
             ],
@@ -3750,6 +3094,10 @@ export async function initializeBot() {
 
       if (userCommand === "/shop") {
         return showBotShopMenu(ctx);
+      }
+
+      if (userCommand === "/balance" || userCommand === "/wallet" || userCommand === "/deposit" || userCommand === "/topup") {
+        return showBalanceMenu(ctx);
       }
 
       if (userCommand === "/supersub") {
