@@ -685,10 +685,13 @@ async function showSuperSubCheckout(ctx: any) {
   }
 }
 
-// Logic to handle FamPay UTR / Transaction ID input for Super Subscription checkout
+// Logic to handle FamPay UTR / Transaction ID input for Super Subscription checkout (single attempt)
 async function handleUtrVerificationInput(ctx: any, userId: string, text: string) {
   const stateData = botShopStates.get(userId);
   if (!stateData || stateData.state !== 'awaiting_utr') return;
+
+  // Enforce single-attempt UTR check: always clear pending checkout state immediately
+  botShopStates.delete(userId);
 
   const paymentId = text.trim();
 
@@ -711,7 +714,6 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
 
       if (!result.ok) {
         if (result.code === 'SOLD_OUT' || result.code === 'ALREADY_OWNED') {
-          botShopStates.delete(userId);
           await ctx.reply(`⚠️ *Super Subscription Notice*\n\n${result.error}`, {
             parse_mode: "Markdown",
             _skipSuperSubButton: true,
@@ -721,17 +723,21 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
         }
 
         await ctx.reply(
-          `⚠️ *Verification Unsuccessful*\n\n${result.error}\n\nMake sure:\n- You paid exact *₹${SUPER_SUB_PRICE}* by scanning the payment QR code above\n- You sent either the *12-digit UTR* or the *FamPay Transaction ID*\n\nPlease reply with the correct ID, or cancel checkout:`,
+          `❌ *Verification Unsuccessful — Checkout Canceled*\n\n${result.error}\n\nMake sure:\n- You paid exact *₹${SUPER_SUB_PRICE}* by scanning the QR code\n- You entered the correct *12-digit UTR* or *FamPay Transaction ID*\n\nPlease restart the checkout process if you still want to buy:`,
           {
             parse_mode: "Markdown",
             _skipSuperSubButton: true,
-            reply_markup: { inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]] }
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Restart Super Sub Checkout", callback_data: "checkout_super_sub" }],
+                [{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]
+              ]
+            }
           } as any
         );
         return;
       }
 
-      botShopStates.delete(userId);
       const expiryStr = result.expiresAt
         ? new Date(result.expiresAt).toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric' })
         : "3 Months";
@@ -759,11 +765,19 @@ async function handleUtrVerificationInput(ctx: any, userId: string, text: string
       return;
     } catch (err: any) {
       await ctx.telegram.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(() => {});
-      await ctx.reply(`❌ *FamPay Verification Error*\n\n${err?.message || 'Error checking payment.'}\n\nPlease retry sending your UTR / FamPay Transaction ID or cancel:`, {
-        parse_mode: "Markdown",
-        _skipSuperSubButton: true,
-        reply_markup: { inline_keyboard: [[{ text: "❌ Cancel Checkout", callback_data: "shop_cancel_payment" }]] }
-      } as any);
+      await ctx.reply(
+        `❌ *FamPay Verification Error — Checkout Canceled*\n\n${err?.message || 'Error checking payment.'}\n\nPlease restart the checkout process if you want to try again:`,
+        {
+          parse_mode: "Markdown",
+          _skipSuperSubButton: true,
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔄 Restart Super Sub Checkout", callback_data: "checkout_super_sub" }],
+              [{ text: "🔙 Go to Start Menu", callback_data: "view_start" }]
+            ]
+          }
+        } as any
+      );
       return;
     }
   }
@@ -3063,21 +3077,16 @@ export async function initializeBot() {
         }
       }
 
-      // Check active checkout/payment state (Super Subscription FamPay flow)
+      // Check active checkout/payment state (Super Subscription FamPay single-attempt flow)
       const userState = botShopStates.get(userId);
       if (userState && userState.state === 'awaiting_utr') {
         if (text.startsWith("/")) {
-          if (text === "/shop" || text === "/start" || text === "/cancel" || text === "/balance") {
-            botShopStates.delete(userId);
-            if (text === "/cancel") {
-              await ctx.reply("❌ Checkout canceled.");
-              return;
-            }
-          } else {
-            await ctx.reply("⚠️ You have a pending Super Subscription checkout. Please send your payment UTR / FamPay Transaction ID or cancel it using /cancel.");
+          botShopStates.delete(userId);
+          if (text.split("@")[0] === "/cancel") {
+            await ctx.reply("❌ Checkout canceled.");
             return;
           }
-        } else {
+        } else if (ctx.chat.type === "private") {
           await handleUtrVerificationInput(ctx, userId, text);
           return;
         }
