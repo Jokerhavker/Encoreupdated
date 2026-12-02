@@ -50,8 +50,11 @@ const UserSchema = new mongoose.Schema({
   encCoins: { type: Number, default: 0 },
   inrBalance: { type: Number, default: 0, min: 0 },
   walletHistory: [{
-    type: { type: String, enum: ['deposit', 'purchase', 'donation', 'refund', 'admin_adjust'] },
+    type: { type: String, enum: ['deposit', 'purchase', 'donation', 'refund', 'admin_adjust', 'gift_card', 'transfer_in', 'transfer_out'] },
     amount: { type: Number },
+    baseAmount: { type: Number },
+    bonusAmount: { type: Number },
+    feeAmount: { type: Number },
     balanceAfter: { type: Number },
     description: { type: String },
     referenceId: { type: String },
@@ -140,7 +143,24 @@ const CouponSchema = new mongoose.Schema({
   tierId: { type: String, required: true }, // specific tier id or 'all'
   maxUses: { type: Number, required: true, default: 5 },
   usedCount: { type: Number, default: 0 },
-  isActive: { type: Boolean, default: true }
+  isActive: { type: Boolean, default: true },
+  isPublic: { type: Boolean, default: false }
+}, { timestamps: true });
+
+const GiftCardSchema = new mongoose.Schema({
+  code: { type: String, required: true, unique: true, uppercase: true, trim: true },
+  amount: { type: Number, required: true, min: 1 },
+  maxRedemptions: { type: Number, required: true, default: 1, min: 1 },
+  redeemedCount: { type: Number, default: 0 },
+  redeemedBy: [{
+    telegramId: { type: String },
+    username: { type: String },
+    firstName: { type: String },
+    redeemedAt: { type: Date, default: Date.now }
+  }],
+  note: { type: String, default: '' },
+  isActive: { type: Boolean, default: true },
+  expiresAt: { type: Date, default: null }
 }, { timestamps: true });
 
 const MirrorBotSchema = new mongoose.Schema({
@@ -237,6 +257,7 @@ export const PendingAction = (mongoose.models.PendingAction || mongoose.model('P
 export const UsedTransaction = (mongoose.models.UsedTransaction || mongoose.model('UsedTransaction', UsedTransactionSchema, 'encore_used_transactions')) as mongoose.Model<any>;
 export const BroadcastHistory = (mongoose.models.BroadcastHistory || mongoose.model('BroadcastHistory', BroadcastHistorySchema, 'encore_broadcast_history')) as mongoose.Model<any>;
 export const Coupon = (mongoose.models.Coupon || mongoose.model('Coupon', CouponSchema, 'encore_coupons')) as mongoose.Model<any>;
+export const GiftCard = (mongoose.models.GiftCard || mongoose.model('GiftCard', GiftCardSchema, 'encore_gift_cards')) as mongoose.Model<any>;
 export const MirrorBot = (mongoose.models.MirrorBot || mongoose.model('MirrorBot', MirrorBotSchema, 'encore_mirror_bots')) as mongoose.Model<any>;
 export const MirrorWallet = (mongoose.models.MirrorWallet || mongoose.model('MirrorWallet', MirrorWalletSchema, 'encore_mirror_wallets')) as mongoose.Model<any>;
 export const MirrorWithdrawalRequest = (mongoose.models.MirrorWithdrawalRequest || mongoose.model('MirrorWithdrawalRequest', MirrorWithdrawalRequestSchema, 'encore_mirror_withdrawal_requests')) as mongoose.Model<any>;

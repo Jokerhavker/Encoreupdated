@@ -5,7 +5,7 @@ import axios from 'axios';
 import { Telegraf } from 'telegraf';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
-import { connectDB, Command, BotUser, BotGroup, Setting, Statlog, UsedTransaction, BroadcastHistory, Coupon, MirrorBot, MirrorWallet, MirrorWithdrawalRequest, Donation, SuperSubscriptionPurchase, setCachedAppUrl, getCachedAppUrl } from './db.js';
+import { connectDB, Command, BotUser, BotGroup, Setting, Statlog, UsedTransaction, BroadcastHistory, Coupon, GiftCard, MirrorBot, MirrorWallet, MirrorWithdrawalRequest, Donation, SuperSubscriptionPurchase, setCachedAppUrl, getCachedAppUrl } from './db.js';
 import { getBot, setupWebhook } from './bot.js';
 import {
   FAMPAY_UPI_ID,
@@ -1105,7 +1105,7 @@ function getClientIp(req: express.Request): string {
 }
 
 // IP check middleware for administrative APIs
-apiRouter.use(['/api/stats/dashboard', '/api/commands', '/api/users', '/api/groups', '/api/settings', '/api/broadcast', '/api/coupons', '/api/admin/super-subscription'], (req, res, next) => {
+apiRouter.use(['/api/stats/dashboard', '/api/commands', '/api/users', '/api/groups', '/api/settings', '/api/broadcast', '/api/coupons', '/api/admin/super-subscription', '/api/admin/deposits', '/api/admin/gift-cards'], (req, res, next) => {
   const ip = getClientIp(req);
   const now = Date.now();
   const status = ipAttempts.get(ip);
@@ -2866,7 +2866,7 @@ apiRouter.get('/api/coupons', requireAdminAuth, async (req, res) => {
 
 apiRouter.post('/api/coupons', requireAdminAuth, async (req, res) => {
   try {
-    const { code, discountPercent, tierId, maxUses, isActive } = req.body;
+    const { code, discountPercent, tierId, maxUses, isActive, isPublic } = req.body;
     if (!code || discountPercent === undefined || !tierId || maxUses === undefined) {
       return res.status(400).json({ error: 'Missing required coupon properties.' });
     }
@@ -2875,7 +2875,14 @@ apiRouter.post('/api/coupons', requireAdminAuth, async (req, res) => {
 
     const coupon = await Coupon.findOneAndUpdate(
       { code: cleanCode },
-      { code: cleanCode, discountPercent: Number(discountPercent), tierId, maxUses: Number(maxUses), isActive: isActive ?? true },
+      {
+        code: cleanCode,
+        discountPercent: Number(discountPercent),
+        tierId,
+        maxUses: Number(maxUses),
+        isActive: isActive ?? true,
+        isPublic: isPublic ?? false,
+      },
       { upsert: true, new: true }
     );
     res.json({ success: true, coupon });
@@ -2891,6 +2898,33 @@ apiRouter.post('/api/coupons/delete', requireAdminAuth, async (req, res) => {
     res.json({ success: true });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// Public active coupons shown on store pages until limit expires
+apiRouter.get('/api/shop/public-coupons', async (_req, res) => {
+  try {
+    const publicCoupons = await Coupon.find({
+      isPublic: true,
+      isActive: true,
+      $expr: { $lt: ['$usedCount', '$maxUses'] },
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.json(
+      publicCoupons.map((c: any) => ({
+        _id: c._id,
+        code: c.code,
+        discountPercent: Number(c.discountPercent || 0),
+        tierId: c.tierId,
+        maxUses: Number(c.maxUses || 0),
+        usedCount: Number(c.usedCount || 0),
+        remainingUses: Math.max(0, Number(c.maxUses || 0) - Number(c.usedCount || 0)),
+      }))
+    );
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -4121,7 +4155,36 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
       throw dupErr;
     }
 
-    // 5. Ensure user exists & atomically credit INR balance
+    // 5. Evaluate active Deposit Bonus Offer rules
+    let bonusPercent = 0;
+    let bonusAmount = 0;
+    try {
+      const bonusSetting = await Setting.findOne({ key: 'depositBonusConfig' }).lean();
+      const bonusCfg = (bonusSetting as any)?.value;
+      if (bonusCfg && bonusCfg.enabled && Array.isArray(bonusCfg.rules)) {
+        const matchingRules = bonusCfg.rules
+          .filter(
+            (r: any) =>
+              r &&
+              r.isActive !== false &&
+              Number(r.minAmount) > 0 &&
+              Number(r.bonusPercent) > 0 &&
+              creditAmount >= Number(r.minAmount)
+          )
+          .sort((a: any, b: any) => Number(b.bonusPercent) - Number(a.bonusPercent));
+
+        if (matchingRules.length > 0) {
+          bonusPercent = Number(matchingRules[0].bonusPercent);
+          bonusAmount = Math.round(((creditAmount * bonusPercent) / 100) * 100) / 100;
+        }
+      }
+    } catch (bonusErr) {
+      console.warn('[Wallet Deposit Bonus Check Error]', bonusErr);
+    }
+
+    const totalCredit = Math.round((creditAmount + bonusAmount) * 100) / 100;
+
+    // 6. Ensure user exists & atomically credit INR balance (base + bonus)
     const tgId = String(telegramId);
     await BotUser.updateOne(
       { telegramId: tgId },
@@ -4131,11 +4194,16 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
 
     const creditedUser = await BotUser.findOneAndUpdate(
       { telegramId: tgId },
-      { $inc: { inrBalance: creditAmount } },
+      { $inc: { inrBalance: totalCredit } },
       { new: true }
     );
 
-    const newBalance = Math.round(Number(creditedUser?.inrBalance || creditAmount) * 100) / 100;
+    const newBalance = Math.round(Number(creditedUser?.inrBalance || totalCredit) * 100) / 100;
+    const depositDescription =
+      bonusAmount > 0
+        ? `Top-Up via FamPay UPI (₹${creditAmount.toFixed(2)} + ${bonusPercent}% Bonus ₹${bonusAmount.toFixed(2)})`
+        : `Added INR to Balance via FamPay UPI`;
+
     await BotUser.updateOne(
       { telegramId: tgId },
       {
@@ -4143,9 +4211,11 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
         $push: {
           walletHistory: {
             type: 'deposit',
-            amount: creditAmount,
+            amount: totalCredit,
+            baseAmount: creditAmount,
+            bonusAmount,
             balanceAfter: newBalance,
-            description: `Added INR to Balance via FamPay UPI`,
+            description: depositDescription,
             referenceId: finalUtr,
             status: 'Success',
             date: new Date(),
@@ -4154,34 +4224,45 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
       }
     );
 
-    // 6. Send Telegram confirmation DM
+    // 7. Send Telegram confirmation DM
     try {
       const botInstance = getBot();
       if (botInstance) {
+        const bonusLine =
+          bonusAmount > 0
+            ? `🎁 *Bonus (${bonusPercent}%):* +₹${bonusAmount.toFixed(2)}\n✨ *Total Credited:* ₹${totalCredit.toFixed(2)}\n`
+            : '';
         await botInstance.telegram.sendMessage(
           tgId,
           `💰 *Wallet Balance Added!* 💰\n\n` +
-          `➕ *Deposited:* ₹${creditAmount.toFixed(2)}\n` +
-          `💳 *Updated Balance:* ₹${newBalance.toFixed(2)}\n` +
-          `🆔 *UTR / Txn ID:* \`${finalUtr}\`\n\n` +
-          `You can now use your Balance to buy Shop items instantly or donate to support us!`,
+            `➕ *Deposited:* ₹${creditAmount.toFixed(2)}\n` +
+            bonusLine +
+            `💳 *Updated Balance:* ₹${newBalance.toFixed(2)}\n` +
+            `🆔 *UTR / Txn ID:* \`${finalUtr}\`\n\n` +
+            `You can now use your Balance to buy Shop items instantly or donate to support us!`,
           { parse_mode: 'Markdown' }
         );
       }
     } catch (botErr) {
-      console.warn("[Wallet Deposit DM failed]", botErr);
+      console.warn('[Wallet Deposit DM failed]', botErr);
     }
 
     res.json({
       success: true,
-      amount: creditAmount,
+      amount: totalCredit,
+      baseAmount: creditAmount,
+      bonusAmount,
+      bonusPercent,
       inrBalance: newBalance,
       utr: finalUtr,
       txnId: finalTxnId,
-      message: `₹${creditAmount.toFixed(2)} added to your INR Balance!`,
+      message:
+        bonusAmount > 0
+          ? `₹${creditAmount.toFixed(2)} + ₹${bonusAmount.toFixed(2)} (${bonusPercent}% Bonus) = ₹${totalCredit.toFixed(2)} added to your INR Balance!`
+          : `₹${creditAmount.toFixed(2)} added to your INR Balance!`,
     });
   } catch (err: any) {
-    console.error("[Wallet Deposit Error]", err);
+    console.error('[Wallet Deposit Error]', err);
     res.status(500).json({ error: err.message || 'Deposit verification failed.' });
   }
 });
@@ -4580,6 +4661,589 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
   } catch (err: any) {
     console.error("[Donation Pay With Balance Error]", err);
     res.status(500).json({ error: err.message || 'Balance donation failed.' });
+  }
+});
+
+// ==========================================
+// PUBLIC BONUS OFFERS, GIFT CARD REDEMPTION, P2P BALANCE TRANSFER & ADMIN DEPOSITS
+// ==========================================
+
+apiRouter.get('/api/wallet/bonus-offers', async (_req, res) => {
+  try {
+    const setting = await Setting.findOne({ key: 'depositBonusConfig' }).lean();
+    const cfg = (setting as any)?.value || { enabled: false, rules: [] };
+    const activeRules = Array.isArray(cfg.rules)
+      ? cfg.rules
+          .filter((r: any) => r && r.isActive !== false && Number(r.minAmount) > 0 && Number(r.bonusPercent) > 0)
+          .sort((a: any, b: any) => Number(a.minAmount) - Number(b.minAmount))
+      : [];
+    res.json({
+      enabled: Boolean(cfg.enabled) && activeRules.length > 0,
+      rules: activeRules,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/wallet/redeem-gift-card', requireUserAuth, async (req: any, res) => {
+  try {
+    const { telegramId, code } = req.body;
+    if (!telegramId || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ error: 'Telegram ID and a valid Gift Card code are required.' });
+    }
+    if (req.telegramId !== String(telegramId)) {
+      return res.status(403).json({ error: 'Forbidden: You cannot redeem a gift card for another user.' });
+    }
+
+    const tgId = String(telegramId);
+    const cleanCode = code.trim().toUpperCase();
+
+    const user = await BotUser.findOne({ telegramId: tgId });
+    if (!user) {
+      return res.status(404).json({ error: 'User account not found. Please start the bot first.' });
+    }
+    if (user.isBanned) {
+      return res.status(403).json({ error: 'Your account is restricted from redeeming gift cards.' });
+    }
+
+    const now = new Date();
+    const claimedCard = await GiftCard.findOneAndUpdate(
+      {
+        code: cleanCode,
+        isActive: true,
+        $expr: { $lt: ['$redeemedCount', '$maxRedemptions'] },
+        'redeemedBy.telegramId': { $ne: tgId },
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+      },
+      {
+        $inc: { redeemedCount: 1 },
+        $push: {
+          redeemedBy: {
+            telegramId: tgId,
+            username: user.username || '',
+            firstName: user.firstName || 'Telegram User',
+            redeemedAt: now,
+          },
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimedCard) {
+      const existing = await GiftCard.findOne({ code: cleanCode }).lean();
+      if (!existing) {
+        return res.status(404).json({ error: 'Invalid gift card code. Please check and try again.' });
+      }
+      if (!existing.isActive) {
+        return res.status(400).json({ error: 'This gift card has been disabled by the administrator.' });
+      }
+      if (existing.expiresAt && new Date(existing.expiresAt) <= now) {
+        return res.status(400).json({ error: 'This gift card has expired.' });
+      }
+      if (Array.isArray(existing.redeemedBy) && existing.redeemedBy.some((r: any) => r.telegramId === tgId)) {
+        return res.status(400).json({ error: 'You have already redeemed this gift card.' });
+      }
+      if (Number(existing.redeemedCount || 0) >= Number(existing.maxRedemptions || 1)) {
+        return res.status(400).json({ error: 'This gift card has already reached its maximum redemptions.' });
+      }
+      return res.status(400).json({ error: 'Could not redeem gift card.' });
+    }
+
+    const cardAmount = Math.round(Number(claimedCard.amount || 0) * 100) / 100;
+    const creditedUser = await BotUser.findOneAndUpdate(
+      { telegramId: tgId },
+      { $inc: { inrBalance: cardAmount } },
+      { new: true }
+    );
+
+    const newBalance = Math.round(Number(creditedUser?.inrBalance || cardAmount) * 100) / 100;
+    await BotUser.updateOne(
+      { telegramId: tgId },
+      {
+        $set: { inrBalance: newBalance },
+        $push: {
+          walletHistory: {
+            type: 'gift_card',
+            amount: cardAmount,
+            balanceAfter: newBalance,
+            description: `Gift Card Redeemed (${cleanCode})`,
+            referenceId: cleanCode,
+            status: 'Success',
+            date: now,
+          },
+        },
+      }
+    );
+
+    try {
+      const botInstance = getBot();
+      if (botInstance) {
+        await botInstance.telegram.sendMessage(
+          tgId,
+          `🎁 *Gift Card Redeemed!* 🎁\n\n` +
+            `🎟️ *Code:* \`${cleanCode}\`\n` +
+            `➕ *Added to Wallet:* ₹${cardAmount.toFixed(2)}\n` +
+            `💳 *Updated Balance:* ₹${newBalance.toFixed(2)}`,
+          { parse_mode: 'Markdown' }
+        );
+      }
+    } catch (botErr) {
+      console.warn('[Gift Card DM failed]', botErr);
+    }
+
+    res.json({
+      success: true,
+      amount: cardAmount,
+      inrBalance: newBalance,
+      code: cleanCode,
+      message: `Gift card redeemed! ₹${cardAmount.toFixed(2)} added to your wallet.`,
+    });
+  } catch (err: any) {
+    console.error('[Gift Card Redeem Error]', err);
+    res.status(500).json({ error: err.message || 'Gift card redemption failed.' });
+  }
+});
+
+async function resolveTransferRecipient(targetInput: string) {
+  const clean = String(targetInput || '').trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const byId = await BotUser.findOne({ telegramId: clean }).lean();
+    if (byId) return byId;
+  }
+  const cleanUsername = clean.replace(/^@+/, '').trim();
+  if (!cleanUsername) return null;
+  const escaped = cleanUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return await BotUser.findOne({ username: { $regex: new RegExp(`^${escaped}$`, 'i') } }).lean();
+}
+
+apiRouter.get('/api/wallet/recipient-lookup', requireUserAuth, async (req: any, res) => {
+  try {
+    const target = typeof req.query.target === 'string' ? req.query.target.trim() : '';
+    if (!target) {
+      return res.status(400).json({ error: 'Enter a recipient Telegram ID or @username.' });
+    }
+    const found = await resolveTransferRecipient(target);
+    if (!found) {
+      return res.status(404).json({ error: 'No bot user found with that Telegram ID or username.' });
+    }
+    if (found.telegramId === req.telegramId) {
+      return res.status(400).json({ error: 'You cannot transfer balance to your own account.' });
+    }
+    if (found.isBanned) {
+      return res.status(400).json({ error: 'Recipient account is currently suspended.' });
+    }
+    res.json({
+      found: true,
+      recipient: {
+        telegramId: found.telegramId,
+        firstName: found.firstName || 'Bot User',
+        username: found.username || '',
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to look up recipient.' });
+  }
+});
+
+apiRouter.post('/api/wallet/transfer', requireUserAuth, async (req: any, res) => {
+  const { telegramId, recipient, amount } = req.body;
+  if (!telegramId || typeof recipient !== 'string' || !recipient.trim() || amount === undefined) {
+    return res.status(400).json({ error: 'Sender Telegram ID, recipient, and amount are required.' });
+  }
+  if (req.telegramId !== String(telegramId)) {
+    return res.status(403).json({ error: 'Forbidden: You cannot transfer balance from another user.' });
+  }
+
+  const tgId = String(telegramId);
+  const grossAmount = Math.round(Number(amount) * 100) / 100;
+  if (!Number.isFinite(grossAmount) || grossAmount < 1 || grossAmount > 100000) {
+    return res.status(400).json({ error: 'Transfer amount must be between ₹1 and ₹1,00,000.' });
+  }
+
+  const feeAmount = Math.round(grossAmount * 0.20 * 100) / 100;
+  const netReceived = Math.round((grossAmount - feeAmount) * 100) / 100;
+  if (netReceived <= 0) {
+    return res.status(400).json({ error: 'Net transfer amount after 20% fee must be positive.' });
+  }
+
+  let senderDebited = false;
+  try {
+    const sender = await BotUser.findOne({ telegramId: tgId }).lean();
+    if (!sender) {
+      return res.status(404).json({ error: 'Your account was not found. Start the bot first.' });
+    }
+    if (sender.isBanned) {
+      return res.status(403).json({ error: 'Your account is restricted from transferring funds.' });
+    }
+
+    const recipientUser = await resolveTransferRecipient(recipient);
+    if (!recipientUser) {
+      return res.status(404).json({ error: 'Recipient user not found. Ask them to /start the bot first.' });
+    }
+    if (recipientUser.telegramId === tgId) {
+      return res.status(400).json({ error: 'You cannot transfer balance to yourself.' });
+    }
+    if (recipientUser.isBanned) {
+      return res.status(400).json({ error: 'Recipient account is currently suspended.' });
+    }
+
+    // Atomic debit of sender
+    const debitedSender = await BotUser.findOneAndUpdate(
+      { telegramId: tgId, inrBalance: { $gte: grossAmount } },
+      { $inc: { inrBalance: -grossAmount } },
+      { new: true }
+    );
+    if (!debitedSender) {
+      return res.status(400).json({
+        error: `Insufficient wallet balance. Required ₹${grossAmount.toFixed(2)}, Available ₹${Number(sender.inrBalance || 0).toFixed(2)}.`,
+      });
+    }
+    senderDebited = true;
+
+    const senderNewBalance = Math.round(Math.max(0, Number(debitedSender.inrBalance || 0)) * 100) / 100;
+
+    // Atomic credit of recipient
+    const creditedRecipient = await BotUser.findOneAndUpdate(
+      { telegramId: recipientUser.telegramId },
+      { $inc: { inrBalance: netReceived } },
+      { new: true }
+    );
+    const recipientNewBalance = Math.round(Number(creditedRecipient?.inrBalance || netReceived) * 100) / 100;
+
+    const txRef = `TRF-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const now = new Date();
+    const recipientLabel = recipientUser.username ? `@${recipientUser.username}` : recipientUser.firstName || recipientUser.telegramId;
+    const senderLabel = sender.username ? `@${sender.username}` : sender.firstName || tgId;
+
+    await Promise.all([
+      BotUser.updateOne(
+        { telegramId: tgId },
+        {
+          $set: { inrBalance: senderNewBalance },
+          $push: {
+            walletHistory: {
+              type: 'transfer_out',
+              amount: grossAmount,
+              baseAmount: netReceived,
+              feeAmount,
+              balanceAfter: senderNewBalance,
+              description: `Sent to ${recipientLabel} (₹${netReceived.toFixed(2)} received · ₹${feeAmount.toFixed(2)} 20% fee)`,
+              referenceId: txRef,
+              status: 'Success',
+              date: now,
+            },
+          },
+        }
+      ),
+      BotUser.updateOne(
+        { telegramId: recipientUser.telegramId },
+        {
+          $set: { inrBalance: recipientNewBalance },
+          $push: {
+            walletHistory: {
+              type: 'transfer_in',
+              amount: netReceived,
+              baseAmount: grossAmount,
+              feeAmount,
+              balanceAfter: recipientNewBalance,
+              description: `Received from ${senderLabel}`,
+              referenceId: txRef,
+              status: 'Success',
+              date: now,
+            },
+          },
+        }
+      ),
+    ]);
+
+    try {
+      const botInstance = getBot();
+      if (botInstance) {
+        await Promise.allSettled([
+          botInstance.telegram.sendMessage(
+            tgId,
+            `💸 *Balance Transferred!* 💸\n\n` +
+              `👤 *Recipient:* ${recipientLabel} (\`${recipientUser.telegramId}\`)\n` +
+              `📤 *Sent:* ₹${grossAmount.toFixed(2)}\n` +
+              `🏷️ *Transfer Fee (20%):* ₹${feeAmount.toFixed(2)}\n` +
+              `✅ *Recipient Received:* ₹${netReceived.toFixed(2)}\n` +
+              `💳 *Remaining Balance:* ₹${senderNewBalance.toFixed(2)}\n` +
+              `🆔 *Ref:* \`${txRef}\``,
+            { parse_mode: 'Markdown' }
+          ),
+          botInstance.telegram.sendMessage(
+            recipientUser.telegramId,
+            `💰 *You Received Wallet Balance!* 💰\n\n` +
+              `👤 *From:* ${senderLabel} (\`${tgId}\`)\n` +
+              `➕ *Credited:* ₹${netReceived.toFixed(2)}\n` +
+              `💳 *Updated Balance:* ₹${recipientNewBalance.toFixed(2)}\n` +
+              `🆔 *Ref:* \`${txRef}\``,
+            { parse_mode: 'Markdown' }
+          ),
+        ]);
+      }
+    } catch (botErr) {
+      console.warn('[Wallet Transfer DM failed]', botErr);
+    }
+
+    res.json({
+      success: true,
+      sentAmount: grossAmount,
+      feeAmount,
+      netReceived,
+      inrBalance: senderNewBalance,
+      referenceId: txRef,
+      recipient: {
+        telegramId: recipientUser.telegramId,
+        firstName: recipientUser.firstName || 'Bot User',
+        username: recipientUser.username || '',
+      },
+      message: `₹${grossAmount.toFixed(2)} transferred! ${recipientLabel} received ₹${netReceived.toFixed(2)} (after ₹${feeAmount.toFixed(2)} 20% fee).`,
+    });
+  } catch (err: any) {
+    if (senderDebited) {
+      await BotUser.updateOne({ telegramId: tgId }, { $inc: { inrBalance: grossAmount } }).catch(() => {});
+    }
+    console.error('[Wallet Transfer Error]', err);
+    res.status(500).json({ error: err.message || 'Balance transfer failed.' });
+  }
+});
+
+// ADMIN DEPOSITS MANAGEMENT ENDPOINTS
+apiRouter.get('/api/admin/deposits', requireAdminAuth, async (_req, res) => {
+  try {
+    const [ledgerRows, bonusSetting, giftCards, totalUsersWithBalance] = await Promise.all([
+      BotUser.aggregate([
+        { $unwind: '$walletHistory' },
+        {
+          $match: {
+            'walletHistory.type': { $in: ['deposit', 'gift_card', 'admin_adjust', 'transfer_in', 'transfer_out'] },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            entryId: '$walletHistory._id',
+            telegramId: '$telegramId',
+            firstName: '$firstName',
+            username: '$username',
+            inrBalance: '$inrBalance',
+            type: '$walletHistory.type',
+            amount: '$walletHistory.amount',
+            baseAmount: '$walletHistory.baseAmount',
+            bonusAmount: '$walletHistory.bonusAmount',
+            feeAmount: '$walletHistory.feeAmount',
+            balanceAfter: '$walletHistory.balanceAfter',
+            description: '$walletHistory.description',
+            referenceId: '$walletHistory.referenceId',
+            status: { $ifNull: ['$walletHistory.status', 'Success'] },
+            date: '$walletHistory.date',
+          },
+        },
+        { $sort: { date: -1 } },
+        { $limit: 500 },
+      ]),
+      Setting.findOne({ key: 'depositBonusConfig' }).lean(),
+      GiftCard.find().sort({ createdAt: -1 }).lean(),
+      BotUser.aggregate([
+        { $group: { _id: null, totalUserBalance: { $sum: { $ifNull: ['$inrBalance', 0] } } } },
+      ]),
+    ]);
+
+    const upiDeposits = ledgerRows.filter((r: any) => r.type === 'deposit');
+    const giftCardRedemptions = ledgerRows.filter((r: any) => r.type === 'gift_card');
+    const transfersOut = ledgerRows.filter((r: any) => r.type === 'transfer_out');
+
+    const totalDepositedBaseInr = upiDeposits.reduce(
+      (sum: number, r: any) => sum + (Number(r.baseAmount ?? r.amount) || 0),
+      0
+    );
+    const totalBonusInr = upiDeposits.reduce(
+      (sum: number, r: any) => sum + (Number(r.bonusAmount) || 0),
+      0
+    );
+    const totalGiftCardInr = giftCardRedemptions.reduce(
+      (sum: number, r: any) => sum + (Number(r.amount) || 0),
+      0
+    );
+    const totalTransferFeesInr = transfersOut.reduce(
+      (sum: number, r: any) => sum + (Number(r.feeAmount) || 0),
+      0
+    );
+
+    res.json({
+      records: ledgerRows,
+      bonusConfig: (bonusSetting as any)?.value || { enabled: false, rules: [] },
+      giftCards,
+      stats: {
+        totalTopupCount: upiDeposits.length,
+        totalDepositedBaseInr: Math.round(totalDepositedBaseInr * 100) / 100,
+        totalBonusInr: Math.round(totalBonusInr * 100) / 100,
+        totalGiftCardInr: Math.round(totalGiftCardInr * 100) / 100,
+        totalTransferFeesInr: Math.round(totalTransferFeesInr * 100) / 100,
+        totalUserWalletHoldings: Math.round((Number(totalUsersWithBalance?.[0]?.totalUserBalance) || 0) * 100) / 100,
+        activeGiftCardsCount: giftCards.filter((g: any) => g.isActive && g.redeemedCount < g.maxRedemptions).length,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/admin/deposits/bonus-config', requireAdminAuth, async (req, res) => {
+  try {
+    const { enabled, rules } = req.body;
+    const sanitizedRules = Array.isArray(rules)
+      ? rules
+          .map((r: any, idx: number) => ({
+            id: String(r?.id || `rule_${Date.now()}_${idx}`),
+            minAmount: Math.max(1, Number(r?.minAmount) || 0),
+            bonusPercent: Math.min(200, Math.max(0.1, Number(r?.bonusPercent) || 0)),
+            label: String(r?.label || '').trim(),
+            isActive: r?.isActive !== false,
+          }))
+          .filter((r: any) => Number.isFinite(r.minAmount) && Number.isFinite(r.bonusPercent) && r.minAmount > 0 && r.bonusPercent > 0)
+      : [];
+
+    const payload = {
+      enabled: Boolean(enabled),
+      rules: sanitizedRules,
+    };
+
+    await Setting.findOneAndUpdate(
+      { key: 'depositBonusConfig' },
+      { key: 'depositBonusConfig', value: payload },
+      { upsert: true, new: true }
+    );
+
+    res.json({ success: true, bonusConfig: payload });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/admin/deposits/manual-adjust', requireAdminAuth, async (req, res) => {
+  try {
+    const { telegramId, operation, amount, note } = req.body;
+    const tgId = String(telegramId || '').trim();
+    const numericAmt = Math.round(Number(amount) * 100) / 100;
+    if (!tgId || !Number.isFinite(numericAmt) || numericAmt <= 0) {
+      return res.status(400).json({ error: 'Valid Telegram ID and positive INR amount are required.' });
+    }
+    const user = await BotUser.findOne({ telegramId: tgId });
+    if (!user) {
+      return res.status(404).json({ error: `User with Telegram ID ${tgId} not found.` });
+    }
+
+    const isDeduct = operation === 'deduct';
+    let updatedUser: any;
+    if (isDeduct) {
+      updatedUser = await BotUser.findOneAndUpdate(
+        { telegramId: tgId, inrBalance: { $gte: numericAmt } },
+        { $inc: { inrBalance: -numericAmt } },
+        { new: true }
+      );
+      if (!updatedUser) {
+        return res.status(400).json({ error: `Insufficient balance to deduct ₹${numericAmt.toFixed(2)}.` });
+      }
+    } else {
+      updatedUser = await BotUser.findOneAndUpdate(
+        { telegramId: tgId },
+        { $inc: { inrBalance: numericAmt } },
+        { new: true }
+      );
+    }
+
+    const newBalance = Math.round(Number(updatedUser.inrBalance || 0) * 100) / 100;
+    const refId = `ADM-${Date.now().toString(36).toUpperCase()}`;
+    await BotUser.updateOne(
+      { telegramId: tgId },
+      {
+        $set: { inrBalance: newBalance },
+        $push: {
+          walletHistory: {
+            type: 'admin_adjust',
+            amount: isDeduct ? -numericAmt : numericAmt,
+            balanceAfter: newBalance,
+            description: String(note || '').trim() || (isDeduct ? 'Admin Balance Deduction' : 'Admin Manual Top-Up Credit'),
+            referenceId: refId,
+            status: 'Success',
+            date: new Date(),
+          },
+        },
+      }
+    );
+
+    res.json({
+      success: true,
+      inrBalance: newBalance,
+      message: `${isDeduct ? 'Deducted' : 'Credited'} ₹${numericAmt.toFixed(2)} ${isDeduct ? 'from' : 'to'} user ${tgId}.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/admin/gift-cards', requireAdminAuth, async (req, res) => {
+  try {
+    const { code, amount, maxRedemptions, note, expiresInDays } = req.body;
+    const parsedAmount = Math.round(Number(amount) * 100) / 100;
+    const parsedMax = Math.max(1, Math.floor(Number(maxRedemptions || 1)));
+
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 1 || parsedAmount > 100000) {
+      return res.status(400).json({ error: 'Gift card amount must be between ₹1 and ₹1,00,000.' });
+    }
+
+    const generatedCode =
+      `ENX-${crypto.randomBytes(2).toString('hex').toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const finalCode = typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : generatedCode;
+
+    const existing = await GiftCard.findOne({ code: finalCode });
+    if (existing) {
+      return res.status(400).json({ error: `Gift card code "${finalCode}" already exists.` });
+    }
+
+    const expiresAt =
+      expiresInDays && Number(expiresInDays) > 0
+        ? new Date(Date.now() + Number(expiresInDays) * 24 * 60 * 60 * 1000)
+        : null;
+
+    const card = await GiftCard.create({
+      code: finalCode,
+      amount: parsedAmount,
+      maxRedemptions: parsedMax,
+      note: String(note || '').trim(),
+      isActive: true,
+      expiresAt,
+    });
+
+    res.json({ success: true, giftCard: card });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/api/admin/gift-cards/toggle', requireAdminAuth, async (req, res) => {
+  try {
+    const { id } = req.body;
+    const card = await GiftCard.findById(id);
+    if (!card) return res.status(404).json({ error: 'Gift card not found.' });
+    card.isActive = !card.isActive;
+    await card.save();
+    res.json({ success: true, giftCard: card });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.delete('/api/admin/gift-cards/:id', requireAdminAuth, async (req, res) => {
+  try {
+    await GiftCard.findByIdAndDelete(req.params.id);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
   }
 });
 

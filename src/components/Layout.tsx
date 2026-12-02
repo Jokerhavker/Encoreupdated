@@ -1,5 +1,5 @@
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, TerminalSquare, Users, MessageSquareShare, Settings, Layers, LogOut, Gift, ShoppingCart, Receipt, Bot, Heart, Crown } from 'lucide-react';
+import { LayoutDashboard, TerminalSquare, Users, MessageSquareShare, Settings, Layers, LogOut, Gift, ShoppingCart, Receipt, Bot, Heart, Crown, Wallet } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import axios from 'axios';
@@ -19,6 +19,7 @@ const navItems = [
   { href: '/settings', label: 'Settings', icon: Settings },
   { href: '/redeem-store', label: 'Redeem Store', icon: Gift },
   { href: '/store-management', label: 'Store Management', icon: ShoppingCart },
+  { href: '/deposits', label: 'Deposits', icon: Wallet },
   { href: '/transactions', label: 'Transactions', icon: Receipt },
   { href: '/donations', label: 'Donations', icon: Heart },
 ];

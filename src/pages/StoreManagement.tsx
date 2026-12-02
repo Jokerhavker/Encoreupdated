@@ -46,6 +46,7 @@ export function StoreManagement() {
   const [newCouponDiscount, setNewCouponDiscount] = useState('20');
   const [newCouponTierId, setNewCouponTierId] = useState('all');
   const [newCouponMaxUses, setNewCouponMaxUses] = useState('5');
+  const [newCouponIsPublic, setNewCouponIsPublic] = useState(false);
 
   // Local editing states for command store configurations
   const [editingPricePerCredit, setEditingPricePerCredit] = useState<{ [key: string]: string }>({});
@@ -151,10 +152,12 @@ export function StoreManagement() {
         discountPercent: discount,
         tierId: newCouponTierId,
         maxUses: maxUses,
-        isActive: true
+        isActive: true,
+        isPublic: newCouponIsPublic,
       });
       if (res.data.success) {
         setNewCouponCode('');
+        setNewCouponIsPublic(false);
         // reload coupons
         const couponsRes = await axios.get('/api/coupons');
         if (Array.isArray(couponsRes.data)) {
@@ -194,13 +197,35 @@ export function StoreManagement() {
         discountPercent: coupon.discountPercent,
         tierId: coupon.tierId,
         maxUses: coupon.maxUses,
-        isActive: !coupon.isActive
+        isActive: !coupon.isActive,
+        isPublic: Boolean(coupon.isPublic),
       });
       if (res.data.success) {
         setCoupons(prev => prev.map(c => c._id === coupon._id ? res.data.coupon : c));
       }
     } catch (err: any) {
       alert(err.response?.data?.error || "Failed to toggle coupon state.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleCouponPublic = async (coupon: any) => {
+    try {
+      setLoading(true);
+      const res = await axios.post('/api/coupons', {
+        code: coupon.code,
+        discountPercent: coupon.discountPercent,
+        tierId: coupon.tierId,
+        maxUses: coupon.maxUses,
+        isActive: Boolean(coupon.isActive),
+        isPublic: !coupon.isPublic,
+      });
+      if (res.data.success) {
+        setCoupons(prev => prev.map(c => c._id === coupon._id ? res.data.coupon : c));
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.error || "Failed to toggle coupon public visibility.");
     } finally {
       setLoading(false);
     }
@@ -933,6 +958,19 @@ export function StoreManagement() {
                 />
               </div>
 
+              <label className="flex items-center justify-between gap-3 bg-white border border-slate-200 rounded-lg p-2.5 cursor-pointer select-none">
+                <div>
+                  <span className="block text-xs font-bold text-slate-700">Public on Store Page</span>
+                  <span className="block text-[10px] text-slate-400">Visible to all users until redemptions expire</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={newCouponIsPublic}
+                  onChange={(e) => setNewCouponIsPublic(e.target.checked)}
+                  className="w-4 h-4 accent-amber-500 cursor-pointer"
+                />
+              </label>
+
               <button
                 type="submit"
                 disabled={loading}
@@ -975,6 +1013,14 @@ export function StoreManagement() {
                             {coupon.code}
                           </span>
                           <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCouponPublic(coupon)}
+                              className={`text-[9px] font-black px-2 py-0.5 rounded transition-all border cursor-pointer ${coupon.isPublic ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100' : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'}`}
+                              title="Toggle public display on Store page"
+                            >
+                              {coupon.isPublic ? 'PUBLIC' : 'PRIVATE'}
+                            </button>
                             <button
                               onClick={() => handleToggleCouponActive(coupon)}
                               className={`text-[9px] font-black px-2 py-0.5 rounded transition-all border cursor-pointer ${coupon.isActive ? 'bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100' : 'bg-slate-100 text-slate-400 border-slate-200 hover:bg-slate-200'}`}

@@ -382,7 +382,7 @@ export default function Donate() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => navigate(`/shop?userid=${userId}&tab=wallet`)}
+                  onClick={() => navigate(`/shop/wallet?userid=${userId}`)}
                   className="h-9 px-3 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />

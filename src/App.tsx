@@ -11,7 +11,6 @@ import { Settings } from './pages/Settings';
 import { Offerwall } from './pages/Offerwall';
 import { Redeem } from './pages/Redeem';
 import { Login } from './pages/Login';
-import { Shop } from './pages/Shop';
 import { StoreManagement } from './pages/StoreManagement';
 import { AdminGuard } from './components/AdminGuard';
 import { RedeemStoreManagement } from './pages/RedeemStoreManagement';
@@ -22,6 +21,13 @@ import Donate from './pages/Donate';
 import { Donations } from './pages/Donations';
 import { MassApiRunner } from './pages/MassApiRunner';
 import { SuperSubscription } from './pages/SuperSubscription';
+import { Deposits } from './pages/Deposits';
+import { StoreLayout } from './components/StoreLayout';
+import { ShopOverview } from './pages/shop/ShopOverview';
+import { ShopMemberships } from './pages/shop/ShopMemberships';
+import { ShopCredits } from './pages/shop/ShopCredits';
+import { ShopWallet } from './pages/shop/ShopWallet';
+import { ShopActivity } from './pages/shop/ShopActivity';
 
 function WebappMaintenanceGuard({ children }: { children: React.ReactNode }) {
   const [maintenance, setMaintenance] = useState<boolean>(false);
@@ -85,7 +91,13 @@ export default function App() {
         <Route path="/suwmwiuwnwkw" element={<Login />} />
         <Route path="/rewards" element={<WebappMaintenanceGuard><Offerwall /></WebappMaintenanceGuard>} />
         <Route path="/redeem" element={<WebappMaintenanceGuard><Redeem /></WebappMaintenanceGuard>} />
-        <Route path="/shop" element={<WebappMaintenanceGuard><Shop /></WebappMaintenanceGuard>} />
+        <Route path="/shop" element={<WebappMaintenanceGuard><StoreLayout /></WebappMaintenanceGuard>}>
+          <Route index element={<ShopOverview />} />
+          <Route path="memberships" element={<ShopMemberships />} />
+          <Route path="credits" element={<ShopCredits />} />
+          <Route path="wallet" element={<ShopWallet />} />
+          <Route path="activity" element={<ShopActivity />} />
+        </Route>
         <Route path="/mirrors" element={<WebappMaintenanceGuard><MirrorManager /></WebappMaintenanceGuard>} />
         <Route path="/donate" element={<Donate />} />
         <Route path="/mass-run" element={<WebappMaintenanceGuard><MassApiRunner /></WebappMaintenanceGuard>} />
@@ -100,6 +112,7 @@ export default function App() {
             <Route path="settings" element={<Settings />} />
             <Route path="redeem-store" element={<RedeemStoreManagement />} />
             <Route path="store-management" element={<StoreManagement />} />
+            <Route path="deposits" element={<Deposits />} />
             <Route path="transactions" element={<Transactions />} />
             <Route path="donations" element={<Donations />} />
             <Route path="super-subscription" element={<SuperSubscription />} />
