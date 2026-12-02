@@ -9,25 +9,20 @@ export const FAMPAY_UPI_ID = "send2ayush@fam";
 export const SUPER_SUB_UPI_ID = FAMPAY_UPI_ID;
 export const SUPER_SUB_PRODUCT_ID = "super_subscription";
 
-export function generateUniquePaymentPurpose(prefix = "ENX"): string {
-  const num = Math.floor(10000 + Math.random() * 90000);
-  return `${prefix}${num}`;
-}
-
 export function buildFamPayUpiString(params: {
   upiId?: string;
   payeeName?: string;
   amount?: number;
-  purpose?: string;
-}): { upiString: string; purpose: string } {
+  note?: string;
+}): { upiString: string } {
   const pa = String(params.upiId || FAMPAY_UPI_ID).trim() || FAMPAY_UPI_ID;
   const pn = String(params.payeeName || "Encore XOSINT").trim() || "Encore XOSINT";
-  const cleanPurpose = String(params.purpose || "").trim() || generateUniquePaymentPurpose("ENX");
   const amtNum = Number(params.amount);
   const amPart = Number.isFinite(amtNum) && amtNum > 0 ? `&am=${amtNum.toFixed(2)}` : "";
-  const encodedPurpose = encodeURIComponent(cleanPurpose);
-  const upiString = `upi://pay?pa=${pa}&pn=${encodeURIComponent(pn)}${amPart}&cu=INR&tr=${encodedPurpose}&tn=${encodedPurpose}`;
-  return { upiString, purpose: cleanPurpose };
+  const cleanNote = String(params.note || "").trim();
+  const tnPart = cleanNote ? `&tn=${encodeURIComponent(cleanNote)}` : "";
+  const upiString = `upi://pay?pa=${pa}&pn=${encodeURIComponent(pn)}${amPart}&cu=INR${tnPart}`;
+  return { upiString };
 }
 
 export async function buildFamPayQrBuffer(upiString: string): Promise<Buffer> {
@@ -122,19 +117,18 @@ export function getEffectiveCommandDailyLimit(
   return baseLimit;
 }
 
-export function buildSuperSubUpiQrUrl(purpose?: string): { upiString: string; qrCodeUrl: string; purpose: string } {
-  const { upiString, purpose: cleanPurpose } = buildFamPayUpiString({
+export function buildSuperSubUpiQrUrl(): { upiString: string; qrCodeUrl: string } {
+  const { upiString } = buildFamPayUpiString({
     upiId: FAMPAY_UPI_ID,
     payeeName: "Encore XOSINT",
     amount: SUPER_SUB_PRICE,
-    purpose,
   });
   const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiString)}`;
-  return { upiString, qrCodeUrl, purpose: cleanPurpose };
+  return { upiString, qrCodeUrl };
 }
 
-export async function buildSuperSubUpiQrBuffer(purpose?: string): Promise<{ upiString: string; qrBuffer: Buffer; qrCodeUrl: string; purpose: string }> {
-  const base = buildSuperSubUpiQrUrl(purpose);
+export async function buildSuperSubUpiQrBuffer(): Promise<{ upiString: string; qrBuffer: Buffer; qrCodeUrl: string }> {
+  const base = buildSuperSubUpiQrUrl();
   const qrBuffer = await buildFamPayQrBuffer(base.upiString);
   return { ...base, qrBuffer };
 }
@@ -153,8 +147,7 @@ function parseFamPayAmount(val: any): number {
 function extractMatchedFamPayTxn(
   data: any,
   expectedAmount: number,
-  fallbackRef: string,
-  expectedPurpose?: string
+  fallbackRef: string
 ) {
   if (!data) return null;
 
@@ -193,13 +186,6 @@ function extractMatchedFamPayTxn(
       continue;
     }
 
-    if (expectedPurpose) {
-      const itemPurpose = String(item.purpose ?? item.note ?? item.tn ?? "").trim().toLowerCase();
-      if (itemPurpose && !itemPurpose.includes(expectedPurpose.toLowerCase())) {
-        continue;
-      }
-    }
-
     const rawAmt = item.money ?? item.amount ?? item.amt ?? item.txnAmount ?? item.value;
     const txnAmount = parseFamPayAmount(rawAmt);
     if (!isNaN(txnAmount) && txnAmount > 0 && Math.abs(txnAmount - Number(expectedAmount)) < 1.0) {
@@ -222,7 +208,6 @@ function extractMatchedFamPayTxn(
         txn_id: txnId || fallbackRef,
         amount: txnAmount,
         payer: String(item.payer || item.sender || item.senderName || item.name || item.from || "").trim(),
-        purpose: String(item.purpose ?? item.note ?? expectedPurpose ?? "").trim(),
       };
     }
   }
@@ -232,67 +217,47 @@ function extractMatchedFamPayTxn(
 
 export interface FamPayVerifyParams {
   expectedAmount: number;
-  purpose?: string;
-  paymentId?: string;
+  paymentId: string;
 }
 
 export async function verifyFamPayPayment(params: FamPayVerifyParams) {
-  const cleanPurpose = String(params.purpose || "").trim();
   const cleanPaymentId = String(params.paymentId || "").trim();
   const expectedAmount = Number(params.expectedAmount);
 
-  if ((!cleanPurpose && !cleanPaymentId) || !Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+  if (!cleanPaymentId || !Number.isFinite(expectedAmount) || expectedAmount <= 0) {
     return null;
   }
 
-  // 1. Primary verification via unique purpose/note if provided
-  if (cleanPurpose) {
-    const purposeUrl = `https://fammapi.vercel.app/fampay?purpose=${encodeURIComponent(cleanPurpose)}`;
+  const endpoints = [
+    `https://fammapi.vercel.app/fampay?utr=${encodeURIComponent(cleanPaymentId)}`,
+    `https://fammapi.vercel.app/fampay?id=${encodeURIComponent(cleanPaymentId)}`,
+  ];
+
+  for (const url of endpoints) {
     try {
-      const res = await axios.get(purposeUrl, { timeout: 15000 });
-      const matched = extractMatchedFamPayTxn(res.data, expectedAmount, cleanPurpose, cleanPurpose);
+      const res = await axios.get(url, { timeout: 15000 });
+      const matched = extractMatchedFamPayTxn(res.data, expectedAmount, cleanPaymentId);
       if (matched) {
-        return { ...matched, matchedBy: "purpose" as const };
+        return matched;
       }
     } catch (err: any) {
-      console.error(`[FamPay Purpose Verification Error] (${purposeUrl}):`, err?.message || err);
-    }
-  }
-
-  // 2. Fallback verification via UTR or FamPay Transaction ID (?utr= and ?id=)
-  if (cleanPaymentId) {
-    const endpoints = [
-      `https://fammapi.vercel.app/fampay?utr=${encodeURIComponent(cleanPaymentId)}`,
-      `https://fammapi.vercel.app/fampay?id=${encodeURIComponent(cleanPaymentId)}`,
-    ];
-
-    for (const url of endpoints) {
-      try {
-        const res = await axios.get(url, { timeout: 15000 });
-        const matched = extractMatchedFamPayTxn(res.data, expectedAmount, cleanPaymentId);
-        if (matched) {
-          return { ...matched, matchedBy: "paymentId" as const };
-        }
-      } catch (err: any) {
-        console.error(`[FamPay Verification Error] (${url}):`, err?.message || err);
-      }
+      console.error(`[FamPay Verification Error] (${url}):`, err?.message || err);
     }
   }
 
   return null;
 }
 
-export async function verifyLegacyFamPayPayment(paymentId: string, expectedAmount = SUPER_SUB_PRICE, purpose?: string) {
+export async function verifyLegacyFamPayPayment(paymentId: string, expectedAmount = SUPER_SUB_PRICE) {
   return verifyFamPayPayment({
     expectedAmount,
     paymentId,
-    purpose,
   });
 }
 
 export interface PurchaseSuperSubResult {
   ok: boolean;
-  code?: "INVALID_INPUT" | "SOLD_OUT" | "ALREADY_OWNED" | "ALREADY_USED" | "PURPOSE_NOT_FOUND" | "NOT_FOUND" | "USER_NOT_FOUND" | "ERROR";
+  code?: "INVALID_INPUT" | "SOLD_OUT" | "ALREADY_OWNED" | "ALREADY_USED" | "NOT_FOUND" | "USER_NOT_FOUND" | "ERROR";
   error?: string;
   slotNumber?: number;
   soldCount?: number;
@@ -308,20 +273,18 @@ export async function purchaseSuperSubscription(params: {
   telegramId: string;
   username?: string;
   firstName?: string;
-  paymentId?: string;
-  purpose?: string;
+  paymentId: string;
   source?: "bot" | "webapp";
 }): Promise<PurchaseSuperSubResult> {
   const telegramId = String(params.telegramId || "").trim();
   const cleanPaymentId = String(params.paymentId || "").trim();
-  const cleanPurpose = String(params.purpose || "").trim();
   const source = params.source || "bot";
 
-  if (!telegramId || (!cleanPaymentId && !cleanPurpose)) {
+  if (!telegramId || !cleanPaymentId) {
     return {
       ok: false,
       code: "INVALID_INPUT",
-      error: "Telegram ID and payment Reference Note or UTR / FamPay Transaction ID are required.",
+      error: "Telegram ID and 12-digit UTR or FamPay Transaction ID are required.",
     };
   }
 
@@ -349,17 +312,14 @@ export async function purchaseSuperSubscription(params: {
       };
     }
 
-    // 3. Double-spend check on raw input IDs
-    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
-    if (lookupIds.length > 0) {
-      const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
-      if (spentTxn) {
-        return {
-          ok: false,
-          code: "ALREADY_USED",
-          error: "This transaction / reference ID has already been verified and used.",
-        };
-      }
+    // 3. Double-spend check on raw input ID
+    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
+    if (spentTxn) {
+      return {
+        ok: false,
+        code: "ALREADY_USED",
+        error: "This UTR / Transaction ID has already been verified and used.",
+      };
     }
 
     // 4. Ensure user record exists
@@ -373,49 +333,39 @@ export async function purchaseSuperSubscription(params: {
       });
     }
 
-    // 5. Verify via FamPay API (?purpose= first, then ?utr= / ?id= fallback)
+    // 5. Verify via FamPay API (?utr= / ?id=)
     const foundTxn = await verifyFamPayPayment({
       expectedAmount: SUPER_SUB_PRICE,
-      purpose: cleanPurpose,
       paymentId: cleanPaymentId,
     });
     if (!foundTxn) {
-      if (cleanPaymentId) {
-        try {
-          userDoc.purchaseHistory.push({
-            productId: SUPER_SUB_PRODUCT_ID,
-            productName: "Super Subscription (3 Months — 10x Credits)",
-            price: SUPER_SUB_PRICE,
-            transactionId: cleanPaymentId,
-            utr: cleanPaymentId,
-            date: new Date(),
-            status: "Failed",
-          });
-          await userDoc.save();
-        } catch (logErr) {
-          console.error("[SuperSub Failed Log Error]", logErr);
-        }
-
-        return {
-          ok: false,
-          code: "NOT_FOUND",
-          error: `Transaction not found on FamPay Gateway or amount does not match ₹${SUPER_SUB_PRICE}. Make sure you paid ₹${SUPER_SUB_PRICE} to ${FAMPAY_UPI_ID} and entered a valid UTR or FamPay Transaction ID.`,
-        };
+      try {
+        userDoc.purchaseHistory.push({
+          productId: SUPER_SUB_PRODUCT_ID,
+          productName: "Super Subscription (3 Months — 10x Credits)",
+          price: SUPER_SUB_PRICE,
+          transactionId: cleanPaymentId,
+          utr: cleanPaymentId,
+          date: new Date(),
+          status: "Failed",
+        });
+        await userDoc.save();
+      } catch (logErr) {
+        console.error("[SuperSub Failed Log Error]", logErr);
       }
 
       return {
         ok: false,
-        code: "PURPOSE_NOT_FOUND",
-        error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`,
+        code: "NOT_FOUND",
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${SUPER_SUB_PRICE}. Make sure you scanned the payment QR code to pay exact ₹${SUPER_SUB_PRICE} and entered a valid 12-digit UTR or FamPay Transaction ID.`,
       };
     }
 
-    const fallbackRef = cleanPaymentId || cleanPurpose;
-    const finalUtr = foundTxn.utr || fallbackRef;
-    const finalTxnId = foundTxn.txn_id || fallbackRef;
+    const finalUtr = foundTxn.utr || cleanPaymentId;
+    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
 
     // 6. Double-spend check on resolved identifiers
-    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId].filter(Boolean)));
     const doubleUsed = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
     if (doubleUsed) {
       return {
@@ -444,7 +394,7 @@ export async function purchaseSuperSubscription(params: {
           username: userDoc.username || params.username,
           firstName: userDoc.firstName || params.firstName,
           amount: SUPER_SUB_PRICE,
-          paymentId: fallbackRef,
+          paymentId: cleanPaymentId,
           utr: finalUtr,
           txnId: finalTxnId,
           payer: foundTxn.payer || "",

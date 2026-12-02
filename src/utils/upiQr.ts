@@ -5,15 +5,14 @@ export function buildUpiPayUrl(params: {
   upiId: string;
   payeeName?: string;
   amount?: number;
-  purpose: string;
+  note?: string;
 }): string {
   const pa = String(params.upiId || 'send2ayush@fam').trim() || 'send2ayush@fam';
   const pn = String(params.payeeName || 'Encore XOSINT').trim() || 'Encore XOSINT';
-  const cleanPurpose = String(params.purpose || '').trim();
+  const cleanNote = String(params.note || '').trim();
   const amtNum = Number(params.amount);
   const amPart = Number.isFinite(amtNum) && amtNum > 0 ? `&am=${amtNum.toFixed(2)}` : '';
-  const encodedPurpose = encodeURIComponent(cleanPurpose);
-  return `upi://pay?pa=${pa}&pn=${encodeURIComponent(pn)}${amPart}&cu=INR&tr=${encodedPurpose}&tn=${encodedPurpose}`;
+  return `upi://pay?pa=${pa}&pn=${encodeURIComponent(pn)}${amPart}&cu=INR${cleanNote ? `&tn=${encodeURIComponent(cleanNote)}` : ''}`;
 }
 
 export function useLocalQrDataUrl(upiUrl: string): string {

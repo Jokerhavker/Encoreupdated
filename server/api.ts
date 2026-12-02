@@ -562,42 +562,32 @@ apiRouter.post('/api/mirror-bots/update-overrides', async (req, res) => {
 // Verify mirror bot plan purchase
 apiRouter.post('/api/mirror-bots/verify-payment', async (req, res) => {
   try {
-    const { token, ownerTelegramId, plan, amount, paymentId, purpose } = req.body;
-    if (!token || !ownerTelegramId || !plan || !amount || (!paymentId && !purpose)) {
+    const { token, ownerTelegramId, plan, amount, paymentId } = req.body;
+    if (!token || !ownerTelegramId || !plan || !amount || !paymentId) {
       return res.status(400).json({ error: 'Missing required validation parameters.' });
     }
 
-    const cleanPaymentId = String(paymentId || '').trim();
-    const cleanPurpose = String(purpose || '').trim();
-    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
+    const cleanPaymentId = String(paymentId).trim();
 
-    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
+    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This UTR / Transaction ID has already been verified and used.' });
     }
 
     const foundTxn = await verifyFamPayPayment({
       expectedAmount: Number(amount),
-      purpose: cleanPurpose,
       paymentId: cleanPaymentId,
     });
 
     if (!foundTxn) {
-      if (!cleanPaymentId && cleanPurpose) {
-        return res.status(404).json({
-          code: 'PURPOSE_NOT_FOUND',
-          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`,
-        });
-      }
       return res.status(404).json({ 
-        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid ₹${amount} to ${FAMPAY_UPI_ID} and entered a valid UTR or FamPay Transaction ID.` 
+        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid exact ₹${amount} via the QR code and entered a valid 12-digit UTR or FamPay Transaction ID.` 
       });
     }
 
-    const fallbackRef = cleanPaymentId || cleanPurpose;
-    const finalUtr = foundTxn.utr || fallbackRef;
-    const finalTxnId = foundTxn.txn_id || fallbackRef;
-    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+    const finalUtr = foundTxn.utr || cleanPaymentId;
+    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId].filter(Boolean)));
 
     const doubleSpentCheck = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
     if (doubleSpentCheck) {
@@ -2163,56 +2153,40 @@ apiRouter.post('/api/donations/send-message', requireAdminAuth, async (req, res)
 
 apiRouter.post('/api/donations/verify-upi', async (req, res) => {
   try {
-    const { name, amount, utr, purpose } = req.body;
+    const { name, amount, utr } = req.body;
     const cleanUtr = String(utr || '').trim();
-    const cleanPurpose = String(purpose || '').trim();
 
-    if (!cleanUtr && !cleanPurpose) {
-      return res.status(400).json({ error: 'Payment Reference ID or UTR / FamPay Transaction ID is required' });
+    if (!cleanUtr) {
+      return res.status(400).json({ error: '12-digit UTR or FamPay Transaction ID is required' });
     }
     if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {
       return res.status(400).json({ error: 'Please specify a valid numeric amount' });
     }
 
-    const lookupIds = [cleanUtr, cleanPurpose].filter(Boolean);
-
-    // Check double spend in UsedTransaction
-    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
-    if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction / reference ID has already been used.' });
+    // Check double spend in UsedTransaction & Donation
+    const [spentTxn, spentDonation] = await Promise.all([
+      UsedTransaction.findOne({ transactionId: cleanUtr }),
+      Donation.findOne({ utr: cleanUtr }),
+    ]);
+    if (spentTxn || spentDonation) {
+      return res.status(400).json({ error: 'This donation UTR / Transaction ID has already been added.' });
     }
 
-    // Check double spend in Donation
-    if (cleanUtr) {
-      const spentDonation = await Donation.findOne({ utr: cleanUtr });
-      if (spentDonation) {
-        return res.status(400).json({ error: 'This donation transaction/UTR ID has already been added.' });
-      }
-    }
-
-    // Verify with FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    // Verify with FamPay Gateway API (?utr= / ?id=)
     const foundTxn = await verifyFamPayPayment({
       expectedAmount: Number(amount),
-      purpose: cleanPurpose,
       paymentId: cleanUtr,
     });
 
     if (!foundTxn) {
-      if (!cleanUtr && cleanPurpose) {
-        return res.status(404).json({
-          code: 'PURPOSE_NOT_FOUND',
-          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your UTR / FamPay Transaction ID below.`
-        });
-      }
       return res.status(404).json({ 
-        error: `Transaction not found on FamPay Gateway or amount does not match ₹${amount}. Ensure payment was made to ${FAMPAY_UPI_ID}.` 
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${amount}. Ensure payment was made via the QR code and entered UTR / FamPay Transaction ID is correct.` 
       });
     }
 
-    const fallbackRef = cleanUtr || cleanPurpose;
-    const finalUtr = foundTxn.utr || fallbackRef;
-    const finalTxnId = foundTxn.txn_id || fallbackRef;
-    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+    const finalUtr = foundTxn.utr || cleanUtr;
+    const finalTxnId = foundTxn.txn_id || cleanUtr;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId].filter(Boolean)));
 
     const [dupUsed, dupDonation] = await Promise.all([
       UsedTransaction.findOne({ transactionId: { $in: resolvedIds } }),
@@ -2965,13 +2939,12 @@ apiRouter.post('/api/shop/validate-coupon', requireUserAuth, async (req, res) =>
 
 apiRouter.post('/api/shop/verify-payment', async (req, res) => {
   try {
-    const { telegramId, productId, amount, paymentId, purpose, creditsCount, couponCode, botRef } = req.body;
-    if (!telegramId || !productId || !amount || (!paymentId && !purpose)) {
-      return res.status(400).json({ error: 'Missing required validation parameters.' });
+    const { telegramId, productId, amount, paymentId, creditsCount, couponCode, botRef } = req.body;
+    if (!telegramId || !productId || !amount || !paymentId) {
+      return res.status(400).json({ error: 'Missing required validation parameters. Please enter your 12-digit UTR or FamPay Transaction ID.' });
     }
 
     const cleanPaymentId = String(paymentId || '').trim();
-    const cleanPurpose = String(purpose || '').trim();
 
     // Validate Coupon if couponCode is supplied
     let activeCoupon: any = null;
@@ -3029,27 +3002,18 @@ apiRouter.post('/api/shop/verify-payment', async (req, res) => {
     }
 
     // 1. Double spend protection across all requests
-    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
-    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
+    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This UTR / Transaction ID has already been verified and used.' });
     }
 
-    // 2. Fetch from FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    // 2. Fetch from FamPay Gateway API (?utr= / ?id=)
     const foundTxn = await verifyFamPayPayment({
       expectedAmount: Number(amount),
-      purpose: cleanPurpose,
       paymentId: cleanPaymentId,
     });
 
     if (!foundTxn) {
-      if (!cleanPaymentId && cleanPurpose) {
-        return res.status(404).json({
-          code: 'PURPOSE_NOT_FOUND',
-          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`
-        });
-      }
-
       try {
         const isSubscription = productId === 'premium' || productId.startsWith('tier_');
         const user = await BotUser.findOne({ telegramId: String(telegramId) });
@@ -3070,14 +3034,13 @@ apiRouter.post('/api/shop/verify-payment', async (req, res) => {
       }
 
       return res.status(404).json({ 
-        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid ₹${amount} to ${FAMPAY_UPI_ID} and entered the correct UTR or FamPay Transaction ID.` 
+        error: `Payment transaction not found on FamPay Gateway or amount mismatch. Ensure you paid ₹${amount} via the QR code and entered the correct 12-digit UTR or FamPay Transaction ID.` 
       });
     }
 
-    const fallbackRef = cleanPaymentId || cleanPurpose;
-    const finalUtr = foundTxn.utr || fallbackRef;
-    const finalTxnId = foundTxn.txn_id || fallbackRef;
-    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+    const finalUtr = foundTxn.utr || cleanPaymentId;
+    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId].filter(Boolean)));
 
     const doubleSpentCheck = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });
     if (doubleSpentCheck) {
@@ -3877,9 +3840,9 @@ apiRouter.get('/api/super-sub/status', async (_req, res) => {
 
 apiRouter.post('/api/super-sub/verify', requireUserAuth, async (req: any, res) => {
   try {
-    const { telegramId, paymentId, purpose } = req.body;
-    if (!telegramId || (!paymentId && !purpose)) {
-      return res.status(400).json({ error: 'Telegram ID and payment Reference Note or UTR / FamPay Transaction ID are required.' });
+    const { telegramId, paymentId } = req.body;
+    if (!telegramId || !paymentId) {
+      return res.status(400).json({ error: 'Telegram ID and 12-digit UTR or FamPay Transaction ID are required.' });
     }
     if (req.telegramId !== String(telegramId)) {
       return res.status(403).json({ error: 'Forbidden: You cannot verify payments for another user.' });
@@ -3890,13 +3853,12 @@ apiRouter.post('/api/super-sub/verify', requireUserAuth, async (req: any, res) =
       telegramId: String(telegramId),
       username: user?.username,
       firstName: user?.firstName,
-      paymentId: paymentId ? String(paymentId) : undefined,
-      purpose: purpose ? String(purpose) : undefined,
+      paymentId: String(paymentId),
       source: 'webapp',
     });
 
     if (!result.ok) {
-      const statusCode = (result.code === 'NOT_FOUND' || result.code === 'PURPOSE_NOT_FOUND') ? 404 : 400;
+      const statusCode = result.code === 'NOT_FOUND' ? 404 : 400;
       return res.status(statusCode).json({ error: result.error, code: result.code });
     }
 
@@ -4095,9 +4057,9 @@ apiRouter.post('/api/admin/super-subscription/remind', requireAdminAuth, async (
 
 apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => {
   try {
-    const { telegramId, amount, paymentId, purpose } = req.body;
-    if (!telegramId || (!paymentId && !purpose) || amount === undefined) {
-      return res.status(400).json({ error: 'Telegram ID, amount, and Reference ID or UTR/Transaction ID are required.' });
+    const { telegramId, amount, paymentId } = req.body;
+    if (!telegramId || !paymentId || amount === undefined) {
+      return res.status(400).json({ error: 'Telegram ID, amount, and 12-digit UTR or FamPay Transaction ID are required.' });
     }
     if (req.telegramId !== String(telegramId)) {
       return res.status(403).json({ error: 'Forbidden: You cannot deposit into another user wallet.' });
@@ -4108,43 +4070,33 @@ apiRouter.post('/api/wallet/deposit', requireUserAuth, async (req: any, res) => 
       return res.status(400).json({ error: 'Please enter a valid top-up amount between ₹1 and ₹1,00,000.' });
     }
 
-    const cleanPaymentId = String(paymentId || '').trim();
-    const cleanPurpose = String(purpose || '').trim();
-    if (!cleanPaymentId && !cleanPurpose) {
-      return res.status(400).json({ error: 'Valid Reference ID, UTR, or FamPay Transaction ID is required.' });
+    const cleanPaymentId = String(paymentId).trim();
+    if (!cleanPaymentId) {
+      return res.status(400).json({ error: 'Valid 12-digit UTR or FamPay Transaction ID is required.' });
     }
 
-    // 1. Double-spend check on raw inputs
-    const lookupIds = [cleanPaymentId, cleanPurpose].filter(Boolean);
-    const spentTxn = await UsedTransaction.findOne({ transactionId: { $in: lookupIds } });
+    // 1. Double-spend check on raw input
+    const spentTxn = await UsedTransaction.findOne({ transactionId: cleanPaymentId });
     if (spentTxn) {
-      return res.status(400).json({ error: 'This transaction / reference ID has already been verified and used.' });
+      return res.status(400).json({ error: 'This UTR / Transaction ID has already been verified and used.' });
     }
 
-    // 2. Verify with FamPay Gateway API (?purpose= primary, then ?utr= / ?id= fallback)
+    // 2. Verify with FamPay Gateway API (?utr= / ?id=)
     const foundTxn = await verifyFamPayPayment({
       expectedAmount: parsedAmount,
-      purpose: cleanPurpose,
       paymentId: cleanPaymentId,
     });
 
     if (!foundTxn) {
-      if (!cleanPaymentId && cleanPurpose) {
-        return res.status(404).json({
-          code: 'PURPOSE_NOT_FOUND',
-          error: `No payment found yet for Reference ID ${cleanPurpose}. Wait a few seconds and retry, or enter your 12-digit UTR / FamPay Transaction ID below.`
-        });
-      }
       return res.status(404).json({
-        error: `Transaction not found on FamPay Gateway or amount does not match ₹${parsedAmount}. Make sure you paid ₹${parsedAmount} to ${FAMPAY_UPI_ID} and entered a valid UTR or FamPay Transaction ID.`
+        error: `Transaction not found on FamPay Gateway or amount does not match ₹${parsedAmount}. Make sure you paid exact ₹${parsedAmount} via the QR code and entered a valid 12-digit UTR or FamPay Transaction ID.`
       });
     }
 
-    const fallbackRef = cleanPaymentId || cleanPurpose;
-    const finalUtr = foundTxn.utr || fallbackRef;
-    const finalTxnId = foundTxn.txn_id || fallbackRef;
+    const finalUtr = foundTxn.utr || cleanPaymentId;
+    const finalTxnId = foundTxn.txn_id || cleanPaymentId;
     const creditAmount = Math.round(Number(foundTxn.amount || parsedAmount) * 100) / 100;
-    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId, cleanPurpose].filter(Boolean)));
+    const resolvedIds = Array.from(new Set([finalUtr, finalTxnId].filter(Boolean)));
 
     // 3. Double-spend check on resolved identifiers
     const dupTxn = await UsedTransaction.findOne({ transactionId: { $in: resolvedIds } });

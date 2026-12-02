@@ -25,10 +25,6 @@ function getTelegramAuthHeaders(tgId: string) {
   };
 }
 
-function generatePurposeCode(): string {
-  return `ENX${Math.floor(10000 + Math.random() * 90000)}`;
-}
-
 export default function Donate() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -50,9 +46,7 @@ export default function Donate() {
   // UPI Form States
   const [upiName, setUpiName] = useState('');
   const [upiAmount, setUpiAmount] = useState('');
-  const [upiUtr, setUpiUtr] = useState('');
-  const [upiPurpose, setUpiPurpose] = useState<string>(() => generatePurposeCode());
-  const [showUtrFallback, setShowUtrFallback] = useState(false);
+  const [upiUtr, setUtrUpiState] = useState('');
 
   // Crypto Form States
   const [cryptoName, setCryptoName] = useState('');
@@ -169,12 +163,13 @@ export default function Donate() {
     }
   };
 
-  const verifyUpiDonation = async (useManualUtr: boolean) => {
+  const handleUpiSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!upiAmount || isNaN(Number(upiAmount)) || Number(upiAmount) <= 0) {
       setErrorMsg('Please enter a valid INR amount.');
       return;
     }
-    if (useManualUtr && !upiUtr.trim()) {
+    if (!upiUtr.trim()) {
       setErrorMsg('Please enter your 12-digit UTR or FamPay Transaction ID.');
       return;
     }
@@ -187,8 +182,7 @@ export default function Donate() {
       const res = await axios.post('/api/donations/verify-upi', {
         name: upiName.trim() || 'Anonymous',
         amount: Number(upiAmount),
-        purpose: upiPurpose,
-        ...(useManualUtr ? { utr: upiUtr.trim() } : {}),
+        utr: upiUtr.trim(),
       });
 
       if (res.data?.success) {
@@ -196,27 +190,18 @@ export default function Donate() {
           `Thank you! Your ₹${upiAmount} donation was verified and posted to the channel leaderboard.`
         );
         setUpiAmount('');
-        setUpiUtr('');
-        setUpiPurpose(generatePurposeCode());
-        setShowUtrFallback(false);
+        setUtrUpiState('');
       } else {
-        setShowUtrFallback(true);
-        setErrorMsg('Payment not detected automatically yet. You can enter your UTR or FamPay Transaction ID below.');
+        setErrorMsg('Verification failed. Please check your UTR or FamPay Transaction ID.');
       }
     } catch (err: any) {
-      setShowUtrFallback(true);
       setErrorMsg(
         err.response?.data?.error ||
-          'No payment found yet for this reference note. Retry auto-verify after 2 seconds or enter your UTR / FamPay Transaction ID below.'
+          'Payment not found or failed to verify. Check your 12-digit UTR or FamPay Transaction ID.'
       );
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleUpiSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await verifyUpiDonation(showUtrFallback && Boolean(upiUtr.trim()));
   };
 
   const handleCryptoSubmit = async (e: React.FormEvent) => {
@@ -263,7 +248,6 @@ export default function Donate() {
     upiId: payeeUpi,
     payeeName: 'Encore XOSINT',
     amount: parsedUpiAmount,
-    purpose: upiPurpose,
   });
   const upiQrImageUrl = useLocalQrDataUrl(upiUrl);
   const cryptoQrImageUrl = config.cryptoWalletAddress
@@ -475,39 +459,6 @@ export default function Donate() {
                   alt="Donation UPI QR"
                   className="w-40 h-40 rounded-xl bg-white p-1.5 border border-slate-200"
                 />
-                <div className="flex items-center gap-2">
-                  <code className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-mono font-semibold text-slate-900">
-                    {payeeUpi}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => copyText(payeeUpi, 'upi')}
-                    className="h-7 px-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs text-slate-700 inline-flex items-center cursor-pointer"
-                  >
-                    {copiedKey === 'upi' ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Clipboard className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-                <div className="flex items-center gap-2 text-xs text-slate-600">
-                  <span>Ref Note:</span>
-                  <code className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono font-bold text-slate-900">
-                    {upiPurpose}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => copyText(upiPurpose, 'purpose')}
-                    className="h-6 px-2 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[11px] text-slate-700 inline-flex items-center cursor-pointer"
-                  >
-                    {copiedKey === 'purpose' ? (
-                      <Check className="w-3 h-3 text-emerald-600" />
-                    ) : (
-                      <Clipboard className="w-3 h-3" />
-                    )}
-                  </button>
-                </div>
                 <a
                   href={upiUrl}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
@@ -516,8 +467,7 @@ export default function Donate() {
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
                 <p className="text-[11px] text-slate-500 text-center leading-snug">
-                  If your UPI app leaves the note empty after scanning, paste{' '}
-                  <code className="font-mono font-bold text-slate-700">{upiPurpose}</code> into the payment note.
+                  Scan this QR code with any UPI app, then enter your 12-digit UTR or FamPay Transaction ID below.
                 </p>
               </div>
 
@@ -549,72 +499,35 @@ export default function Donate() {
                 />
               </div>
 
-              {!showUtrFallback ? (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => verifyUpiDonation(false)}
-                    className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                  >
-                    {loading ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Checking FamPay Gateway...</span>
-                      </>
-                    ) : (
-                      <span>Verify Payment</span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowUtrFallback(true)}
-                    className="w-full text-[11px] font-medium text-slate-500 hover:text-slate-800 underline cursor-pointer"
-                  >
-                    Already paid? Enter UTR or FamPay Transaction ID manually
-                  </button>
+              <div className="space-y-3 pt-1">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    12-Digit UTR or FamPay Transaction ID
+                  </label>
+                  <input
+                    type="text"
+                    value={upiUtr}
+                    onChange={(e) => setUtrUpiState(e.target.value)}
+                    placeholder="e.g. 627546785553 or FMPIB..."
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                  />
                 </div>
-              ) : (
-                <div className="space-y-3 pt-1">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      UTR or FamPay Transaction ID (Fallback)
-                    </label>
-                    <input
-                      type="text"
-                      value={upiUtr}
-                      onChange={(e) => setUpiUtr(e.target.value)}
-                      placeholder="e.g. 627546785553 or FMPIB..."
-                      className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-                    />
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => verifyUpiDonation(false)}
-                      className="h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <span>Retry Auto-Verify</span>
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                    >
-                      {loading ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                          <span>Verifying with FamPay...</span>
-                        </>
-                      ) : (
-                        <span>Verify with UTR / Txn ID</span>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              )}
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full h-11 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying Payment...</span>
+                    </>
+                  ) : (
+                    <span>Verify & Submit Donation</span>
+                  )}
+                </button>
+              </div>
             </form>
           )}
 
