@@ -225,6 +225,7 @@ const MirrorWithdrawalRequestSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 const DonationSchema = new mongoose.Schema({
+  telegramId: { type: String, index: true }, // Populated for Telegram-connected wallet donations
   name: { type: String, required: true },
   amount: { type: Number, required: true }, // value in the native unit (INR for upi/balance, USD for crypto)
   method: { type: String, enum: ['upi', 'crypto', 'balance'], required: true },

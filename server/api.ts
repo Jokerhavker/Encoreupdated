@@ -1867,15 +1867,26 @@ apiRouter.post('/api/settings', requireAdminAuth, async (req, res) => {
   res.json({ success: true });
 });
 
-// Helper to update Telegram Donation leaderboard message
-async function updateDonationMessage(providedAppUrl?: string) {
-  const bot = getBot();
-  if (!bot) {
-    console.warn("Main Telegram bot is not initialized. Cannot update donation message.");
-    return;
-  }
+function sanitizeTelegramMdName(name: string): string {
+  return String(name || 'Anonymous').replace(/[*_`\[\]]/g, '').trim() || 'Anonymous';
+}
 
-  const messageIdSetting = await Setting.findOne({ key: 'donationChannelMessageId' });
+function formatLeaderboardInr(amount: number): string {
+  const rounded = Math.round(Number(amount || 0) * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+}
+
+async function resolveMainBotUsername(bot: any): Promise<string> {
+  if (bot?.botInfo?.username) return String(bot.botInfo.username);
+  try {
+    const me = await bot.telegram.getMe();
+    return me?.username ? String(me.username) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function buildDonationLeaderboardPayload(bot: any, providedAppUrl?: string) {
   const donations = await Donation.find({ status: 'Approved' });
 
   // Sort by INR equivalent value descending
@@ -1898,17 +1909,18 @@ async function updateDonationMessage(providedAppUrl?: string) {
       else if (i === 2) medal = " 🥉";
       else medal = " 🎖️";
 
+      const safeName = sanitizeTelegramMdName(d.name);
       if (d.method === 'crypto') {
-        text += `${i + 1}. *${d.name}* - $${d.amount} (${d.cryptoCurrency})${medal}\n`;
+        text += `${i + 1}. *${safeName}* - $${d.amount} (${d.cryptoCurrency})${medal}\n`;
       } else {
-        text += `${i + 1}. *${d.name}* - ₹${d.amount}${medal}\n`;
+        text += `${i + 1}. *${safeName}* - ₹${formatLeaderboardInr(d.amount)}${medal}\n`;
       }
     });
     text += "\n";
   }
 
   text += "━━━━━━━━━━━━━━━━━━━━\n";
-  text += "Donate using the given webapp below👇!";
+  text += "Tap below to open our Donation WebApp via Bot 👇!";
 
   const appUrlSetting = await Setting.findOne({ key: 'appUrl' });
   let appUrl = appUrlSetting?.value || getCachedAppUrl() || providedAppUrl || '';
@@ -1916,11 +1928,28 @@ async function updateDonationMessage(providedAppUrl?: string) {
     appUrl = providedAppUrl;
   }
 
+  const botUsername = await resolveMainBotUsername(bot);
+  const buttonUrl = botUsername ? `https://t.me/${botUsername}?start=donate` : `${appUrl}/donate`;
+
   const keyboard = {
     inline_keyboard: [
-      [{ text: "Donate Now 💸", url: `${appUrl}/donate` }]
+      [{ text: "Donate Now 💸", url: buttonUrl }]
     ]
   };
+
+  return { text, keyboard, appUrl, appUrlSetting };
+}
+
+// Helper to update Telegram Donation leaderboard message
+async function updateDonationMessage(providedAppUrl?: string) {
+  const bot = getBot();
+  if (!bot) {
+    console.warn("Main Telegram bot is not initialized. Cannot update donation message.");
+    return;
+  }
+
+  const messageIdSetting = await Setting.findOne({ key: 'donationChannelMessageId' });
+  const { text, keyboard } = await buildDonationLeaderboardPayload(bot, providedAppUrl);
 
   // Auto-heal: If there is no active donation leader board message ID, send a new one
   if (!messageIdSetting || !messageIdSetting.value) {
@@ -2079,46 +2108,10 @@ apiRouter.post('/api/donations/send-message', requireAdminAuth, async (req, res)
     const reqHost = req.headers.host;
     const currentOrigin = `${reqProtocol}://${reqHost}`;
 
-    const donations = await Donation.find({ status: 'Approved' });
-    const sorted = donations.sort((a, b) => {
-      const valA = a.method === 'crypto' ? a.amount * 83 : a.amount;
-      const valB = b.method === 'crypto' ? b.amount * 83 : b.amount;
-      return valB - valA;
-    });
-
-    let text = "🏆 *Top Donations!*\n";
-    text += "━━━━━━━━━━━━━━━━━━━━\n\n";
-
-    if (sorted.length === 0) {
-      text += "No donations yet! Be the first to support our channel context ❤️\n\n";
-    } else {
-      sorted.slice(0, 10).forEach((d, i) => {
-        let medal = "";
-        if (i === 0) medal = " 🥇";
-        else if (i === 1) medal = " 🥈";
-        else if (i === 2) medal = " 🥉";
-        else medal = " 🎖️";
-
-        if (d.method === 'crypto') {
-          text += `${i + 1}. *${d.name}* - $${d.amount} (${d.cryptoCurrency})${medal}\n`;
-        } else {
-          text += `${i + 1}. *${d.name}* - ₹${d.amount}${medal}\n`;
-        }
-      });
-      text += "\n";
-    }
-
-    text += "━━━━━━━━━━━━━━━━━━━━\n";
-    text += "Donate using the given webapp below👇!";
-
-    const appUrlSetting = await Setting.findOne({ key: 'appUrl' });
-    let appUrl = appUrlSetting?.value || getCachedAppUrl() || currentOrigin;
-    if (!appUrl.startsWith('http')) {
-      appUrl = currentOrigin;
-    }
+    const { text, keyboard, appUrl, appUrlSetting } = await buildDonationLeaderboardPayload(bot, currentOrigin);
 
     // Auto-update appUrl in database settings and cache if it was empty/relative so we remember it
-    if (appUrl !== appUrlSetting?.value) {
+    if (appUrl && appUrl !== appUrlSetting?.value) {
       await Setting.findOneAndUpdate(
         { key: 'appUrl' },
         { value: appUrl },
@@ -2126,12 +2119,6 @@ apiRouter.post('/api/donations/send-message', requireAdminAuth, async (req, res)
       );
       setCachedAppUrl(appUrl);
     }
-
-    const keyboard = {
-      inline_keyboard: [
-        [{ text: "Donate Now 💸", url: `${appUrl}/donate` }]
-      ]
-    };
 
     const sent = await bot.telegram.sendMessage('@encorexosint', text, {
       parse_mode: 'Markdown',
@@ -4567,9 +4554,56 @@ apiRouter.post('/api/super-sub/pay-with-balance', requireUserAuth, async (req: a
   }
 });
 
+async function getUserPreviousBalanceDonations(userDoc: any, tgId: string) {
+  const history = Array.isArray(userDoc?.walletHistory) ? userDoc.walletHistory : [];
+  const legacyRefs = history
+    .filter((h: any) => h && h.type === 'donation' && typeof h.referenceId === 'string' && h.referenceId.startsWith('BAL-DON-'))
+    .map((h: any) => String(h.referenceId));
+
+  const ownerClauses: any[] = [{ telegramId: tgId }];
+  if (legacyRefs.length > 0) {
+    ownerClauses.push({ utr: { $in: legacyRefs } });
+  }
+
+  return Donation.find({
+    status: 'Approved',
+    method: 'balance',
+    $or: ownerClauses,
+  })
+    .sort({ updatedAt: -1, createdAt: -1 })
+    .lean();
+}
+
+apiRouter.get('/api/donations/wallet-previous', requireUserAuth, async (req: any, res) => {
+  try {
+    const requestedId = String(req.query.telegramId || req.telegramId || '').trim();
+    if (!requestedId || req.telegramId !== requestedId) {
+      return res.status(403).json({ error: 'Forbidden: You can only view your own Telegram wallet donations.' });
+    }
+
+    const userDoc = await BotUser.findOne({ telegramId: requestedId }).select('walletHistory').lean();
+    if (!userDoc) {
+      return res.json({ previousDonations: [] });
+    }
+
+    const previousDonations = await getUserPreviousBalanceDonations(userDoc, requestedId);
+    res.json({
+      previousDonations: previousDonations.map((d: any) => ({
+        _id: String(d._id),
+        name: d.name,
+        amount: Number(d.amount || 0),
+        updatedAt: d.updatedAt,
+        createdAt: d.createdAt,
+      })),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to fetch previous wallet donations.' });
+  }
+});
+
 apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: any, res) => {
   try {
-    const { telegramId, name, amount } = req.body;
+    const { telegramId, name, amount, addToPrevious, targetDonationId } = req.body;
     if (!telegramId) {
       return res.status(400).json({ error: 'Telegram ID is required to donate using balance.' });
     }
@@ -4588,6 +4622,34 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
       return res.status(404).json({ error: 'User wallet not found. Please start the bot and top up your balance first.' });
     }
 
+    const shouldAddToPrevious = addToPrevious === true;
+    let targetPrevDonation: any = null;
+    const legacyRefs = (Array.isArray(existing.walletHistory) ? existing.walletHistory : [])
+      .filter((h: any) => h && h.type === 'donation' && typeof h.referenceId === 'string' && h.referenceId.startsWith('BAL-DON-'))
+      .map((h: any) => String(h.referenceId));
+
+    if (shouldAddToPrevious) {
+      const prevDonations = await getUserPreviousBalanceDonations(existing, tgId);
+      if (prevDonations.length === 0) {
+        return res.status(400).json({
+          error: 'No previous wallet donation found for your Telegram account. Make a wallet donation first to add onto it.',
+        });
+      }
+
+      if (targetDonationId) {
+        const cleanTargetId = String(targetDonationId).trim();
+        if (!mongoose.Types.ObjectId.isValid(cleanTargetId)) {
+          return res.status(400).json({ error: 'Invalid previous donation selected.' });
+        }
+        targetPrevDonation = prevDonations.find((d: any) => String(d._id) === cleanTargetId) || null;
+        if (!targetPrevDonation) {
+          return res.status(403).json({ error: 'Selected donation does not belong to your Telegram wallet.' });
+        }
+      } else {
+        targetPrevDonation = prevDonations[0];
+      }
+    }
+
     const debitedUser = await BotUser.findOneAndUpdate(
       { telegramId: tgId, inrBalance: { $gte: parsedAmount } },
       { $inc: { inrBalance: -parsedAmount } },
@@ -4603,6 +4665,55 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
 
     const updatedBalance = Math.round(Number(debitedUser.inrBalance || 0) * 100) / 100;
     const balRef = `BAL-DON-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const trimmedInputName = typeof name === 'string' ? name.trim().slice(0, 60) : '';
+    const donorDisplayName =
+      trimmedInputName ||
+      debitedUser.firstName ||
+      (debitedUser.username ? `@${debitedUser.username}` : 'Anonymous');
+
+    let finalDonation: any = null;
+    let merged = false;
+    let previousAmount = 0;
+
+    if (shouldAddToPrevious && targetPrevDonation) {
+      const ownerFilter: any = {
+        _id: targetPrevDonation._id,
+        status: 'Approved',
+        method: 'balance',
+        $or: [{ telegramId: tgId }, ...(legacyRefs.length > 0 ? [{ utr: { $in: legacyRefs } }] : [])],
+      };
+      const updatedName = trimmedInputName || targetPrevDonation.name || donorDisplayName;
+      previousAmount = Math.round(Number(targetPrevDonation.amount || 0) * 100) / 100;
+
+      finalDonation = await Donation.findOneAndUpdate(
+        ownerFilter,
+        {
+          $inc: { amount: parsedAmount },
+          $set: {
+            telegramId: tgId,
+            name: updatedName,
+          },
+        },
+        { new: true }
+      );
+
+      if (finalDonation) {
+        finalDonation.amount = Math.round(Number(finalDonation.amount || 0) * 100) / 100;
+        await Donation.updateOne({ _id: finalDonation._id }, { $set: { amount: finalDonation.amount } });
+        merged = true;
+      }
+    }
+
+    if (!finalDonation) {
+      finalDonation = await Donation.create({
+        telegramId: tgId,
+        name: donorDisplayName,
+        amount: parsedAmount,
+        method: 'balance',
+        utr: balRef,
+        status: 'Approved',
+      });
+    }
 
     await BotUser.updateOne(
       { telegramId: tgId },
@@ -4613,7 +4724,9 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
             type: 'donation',
             amount: parsedAmount,
             balanceAfter: updatedBalance,
-            description: 'Community Donation to @encorexosint',
+            description: merged
+              ? `Added to previous donation (Total ₹${Number(finalDonation.amount || 0).toFixed(2)})`
+              : 'Community Donation to @encorexosint',
             referenceId: balRef,
             status: 'Success',
             date: new Date(),
@@ -4622,16 +4735,6 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
       }
     );
 
-    const donorDisplayName = String(name || '').trim() || debitedUser.firstName || (debitedUser.username ? `@${debitedUser.username}` : 'Anonymous');
-
-    const newDonation = await Donation.create({
-      name: donorDisplayName,
-      amount: parsedAmount,
-      method: 'balance',
-      utr: balRef,
-      status: 'Approved',
-    });
-
     const reqProtocol = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     const currentOrigin = `${reqProtocol}://${req.headers.host}`;
     await updateDonationMessage(currentOrigin);
@@ -4639,14 +4742,18 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
     try {
       const botInstance = getBot();
       if (botInstance) {
-        await botInstance.telegram.sendMessage(
-          tgId,
-          `❤️ *Thank You for Your Donation!* ❤️\n\n` +
-          `💰 *Contributed:* ₹${parsedAmount.toFixed(2)} (from Wallet Balance)\n` +
-          `💳 *Remaining Balance:* ₹${updatedBalance.toFixed(2)}\n` +
-          `🏆 The @encorexosint channel leaderboard has been updated!`,
-          { parse_mode: 'Markdown' }
-        );
+        const dmLines = merged
+          ? `❤️ *Thank You for Adding to Your Donation!* ❤️\n\n` +
+            `➕ *Added:* ₹${parsedAmount.toFixed(2)} (from Wallet Balance)\n` +
+            `🏆 *New Leaderboard Total:* ₹${Number(finalDonation.amount || 0).toFixed(2)}\n` +
+            `💳 *Remaining Balance:* ₹${updatedBalance.toFixed(2)}\n` +
+            `The @encorexosint channel leaderboard has been updated!`
+          : `❤️ *Thank You for Your Donation!* ❤️\n\n` +
+            `💰 *Contributed:* ₹${parsedAmount.toFixed(2)} (from Wallet Balance)\n` +
+            `💳 *Remaining Balance:* ₹${updatedBalance.toFixed(2)}\n` +
+            `🏆 The @encorexosint channel leaderboard has been updated!`;
+
+        await botInstance.telegram.sendMessage(tgId, dmLines, { parse_mode: 'Markdown' });
       }
     } catch (botErr) {
       console.warn("[Balance Donation DM failed]", botErr);
@@ -4655,8 +4762,12 @@ apiRouter.post('/api/donations/pay-with-balance', requireUserAuth, async (req: a
     res.json({
       success: true,
       inrBalance: updatedBalance,
-      donation: newDonation,
-      message: `Thank you! ₹${parsedAmount.toFixed(2)} donated from your Balance.`,
+      donation: finalDonation,
+      merged,
+      previousAmount,
+      message: merged
+        ? `Thank you! +₹${parsedAmount.toFixed(2)} added. Your leaderboard total is now ₹${Number(finalDonation.amount || 0).toFixed(2)}!`
+        : `Thank you! ₹${parsedAmount.toFixed(2)} donated from your Balance.`,
     });
   } catch (err: any) {
     console.error("[Donation Pay With Balance Error]", err);

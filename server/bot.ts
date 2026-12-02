@@ -409,6 +409,60 @@ async function showBalanceMenu(ctx: any) {
   }
 }
 
+// Render Donation WebApp launcher (opened via /start donate from channel leaderboard or /donate)
+async function showDonateMenu(ctx: any, extraReplyOpts: any = {}) {
+  const isGroup = ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+  const botUsername = ctx.botInfo?.username || "bot";
+  const userId = String(ctx.from?.id || "");
+  const appUrl = getAppUrl();
+
+  if (isGroup) {
+    await ctx.reply(
+      `❤️ *Support @encorexosint*\n\nOpen our bot in private chat to launch the Donation WebApp with your connected Telegram Wallet.`,
+      {
+        ...extraReplyOpts,
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "❤️ Open Donate in PM", url: `https://t.me/${botUsername}?start=donate` }]
+          ]
+        }
+      }
+    ).catch(() => {});
+    return;
+  }
+
+  let inrBalance = 0;
+  try {
+    if (userId) {
+      const userDoc = await BotUser.findOne({ telegramId: userId }).select("inrBalance").lean();
+      inrBalance = Number((userDoc as any)?.inrBalance || 0);
+    }
+  } catch {}
+
+  const donateUrl = `${appUrl}/donate?userid=${userId}`;
+  const walletUrl = `${appUrl}/shop/wallet?userid=${userId}`;
+
+  const messageText =
+    `❤️ *Support @encorexosint* ❤️\n\n` +
+    `💳 *Your Wallet Balance:* *₹${inrBalance.toFixed(2)}*\n\n` +
+    `Open the Donation WebApp below to donate using your connected Telegram Wallet Balance (or UPI / Crypto) and appear live on the channel leaderboard!`;
+
+  const keyboard = {
+    inline_keyboard: [
+      [{ text: "❤️ Open Donation WebApp", web_app: { url: donateUrl }, style: "success" } as any],
+      [{ text: "💰 Top Up Wallet Balance", web_app: { url: walletUrl } } as any],
+      [{ text: "🔙 Back to Start", callback_data: "view_start" }],
+    ],
+  };
+
+  if (ctx.callbackQuery && ctx.callbackQuery.message) {
+    await ctx.editMessageText(messageText, { parse_mode: "Markdown", reply_markup: keyboard }).catch(() => {});
+  } else {
+    await ctx.reply(messageText, { ...extraReplyOpts, parse_mode: "Markdown", reply_markup: keyboard }).catch(() => {});
+  }
+}
+
 function escapeBotMarkdown(text: string): string {
   return String(text || "").replace(/([_*`\[])/g, "\\$1");
 }
@@ -3117,6 +3171,10 @@ export async function initializeBot() {
             return showMoreOptionsMenu(ctx);
           }
 
+          if (param && param.startsWith("donate")) {
+            return showDonateMenu(ctx, replyOptions);
+          }
+
           await showStartMenu(ctx, replyOptions);
           return;
         } else {
@@ -3136,6 +3194,10 @@ export async function initializeBot() {
 
       if (userCommand === "/balance" || userCommand === "/wallet" || userCommand === "/deposit" || userCommand === "/topup") {
         return showBalanceMenu(ctx);
+      }
+
+      if (userCommand === "/donate") {
+        return showDonateMenu(ctx, replyOptions);
       }
 
       if (userCommand === "/supersub") {

@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   Plus,
   ExternalLink,
+  Layers,
 } from 'lucide-react';
 
 function getTelegramAuthHeaders(tgId: string) {
@@ -42,6 +43,9 @@ export default function Donate() {
   // Balance Donation Form States
   const [balName, setBalName] = useState('');
   const [balAmount, setBalAmount] = useState('50');
+  const [previousDonations, setPreviousDonations] = useState<any[]>([]);
+  const [addToPrevious, setAddToPrevious] = useState(false);
+  const [selectedDonationId, setSelectedDonationId] = useState('');
 
   // UPI Form States
   const [upiName, setUpiName] = useState('');
@@ -59,6 +63,25 @@ export default function Donate() {
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const fetchPreviousDonations = useCallback(async (tgId: string) => {
+    if (!tgId) return;
+    try {
+      const res = await axios.get(`/api/donations/wallet-previous?telegramId=${encodeURIComponent(tgId)}`, {
+        headers: getTelegramAuthHeaders(tgId),
+      });
+      const list = Array.isArray(res.data?.previousDonations) ? res.data.previousDonations : [];
+      setPreviousDonations(list);
+      if (list.length > 0) {
+        setSelectedDonationId((prev) => (prev && list.some((d: any) => d._id === prev) ? prev : list[0]._id));
+      } else {
+        setAddToPrevious(false);
+        setSelectedDonationId('');
+      }
+    } catch {
+      setPreviousDonations([]);
+    }
+  }, []);
+
   const fetchUserBalance = useCallback(async (tgId: string) => {
     if (!tgId) return;
     try {
@@ -74,11 +97,12 @@ export default function Donate() {
           setBalName((prev) => prev || res.data.firstName);
           setUpiName((prev) => prev || res.data.firstName);
         }
+        fetchPreviousDonations(tgId);
       }
     } catch {
       // Public visitors outside Telegram Mini App fall back smoothly to UPI / Crypto
     }
-  }, []);
+  }, [fetchPreviousDonations]);
 
   useEffect(() => {
     let uId = searchParams.get('userid') || '';
@@ -117,6 +141,18 @@ export default function Donate() {
   };
 
   const inrBalance = Number(user?.inrBalance || 0);
+  const selectedPrevDonation =
+    previousDonations.find((d) => d._id === selectedDonationId) || previousDonations[0] || null;
+
+  const handleSelectMode = (mergeMode: boolean) => {
+    setAddToPrevious(mergeMode);
+    setErrorMsg('');
+    if (mergeMode && selectedPrevDonation?.name) {
+      setBalName(selectedPrevDonation.name);
+    } else if (!mergeMode && user?.firstName) {
+      setBalName(user.firstName);
+    }
+  };
 
   const handleBalanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -138,6 +174,8 @@ export default function Donate() {
     setSuccessMsg('');
     setErrorMsg('');
 
+    const useMerge = Boolean(addToPrevious && selectedPrevDonation);
+
     try {
       const res = await axios.post(
         '/api/donations/pay-with-balance',
@@ -145,16 +183,20 @@ export default function Donate() {
           telegramId: userId,
           name: balName.trim() || user.firstName || 'Anonymous',
           amount: amt,
+          addToPrevious: useMerge,
+          targetDonationId: useMerge ? selectedPrevDonation._id : undefined,
         },
         { headers: getTelegramAuthHeaders(userId) }
       );
 
       if (res.data?.success) {
         setSuccessMsg(
-          `Thank you! ₹${amt.toFixed(2)} donated from your Wallet Balance. The @encorexosint leaderboard is updated.`
+          res.data.message ||
+            `Thank you! ₹${amt.toFixed(2)} donated from your Wallet Balance. The @encorexosint leaderboard is updated.`
         );
         setUser((prev: any) => (prev ? { ...prev, inrBalance: res.data.inrBalance } : prev));
         setBalAmount('');
+        await fetchPreviousDonations(userId);
       }
     } catch (err: any) {
       setErrorMsg(err.response?.data?.error || 'Could not process balance donation.');
@@ -390,6 +432,103 @@ export default function Donate() {
                 </button>
               </div>
 
+              {previousDonations.length > 0 && selectedPrevDonation && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Leaderboard Donation Mode</span>
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-500">
+                      Telegram Wallet Only
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectMode(false)}
+                      className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        !addToPrevious
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="block text-xs font-semibold">New Entry</span>
+                      <span
+                        className={`block text-[11px] mt-0.5 ${
+                          !addToPrevious ? 'text-slate-300' : 'text-slate-500'
+                        }`}
+                      >
+                        Separate ₹{Number(balAmount || 0).toFixed(0)} row
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectMode(true)}
+                      className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        addToPrevious
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="block text-xs font-semibold">Add to Previous</span>
+                      <span
+                        className={`block text-[11px] mt-0.5 tabular-nums ${
+                          addToPrevious ? 'text-emerald-100' : 'text-slate-500'
+                        }`}
+                      >
+                        ₹{Number(selectedPrevDonation.amount || 0).toFixed(0)} → ₹
+                        {(
+                          Number(selectedPrevDonation.amount || 0) +
+                          (Number(balAmount) > 0 ? Number(balAmount) : 0)
+                        ).toFixed(0)}
+                      </span>
+                    </button>
+                  </div>
+
+                  {addToPrevious && previousDonations.length > 1 && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Select Previous Leaderboard Entry
+                      </label>
+                      <select
+                        value={selectedPrevDonation._id}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedDonationId(nextId);
+                          const match = previousDonations.find((d) => d._id === nextId);
+                          if (match?.name) setBalName(match.name);
+                        }}
+                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                      >
+                        {previousDonations.map((d) => (
+                          <option key={d._id} value={d._id}>
+                            {d.name} — Currently ₹{Number(d.amount || 0).toFixed(2)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {addToPrevious && (
+                    <p className="text-[11px] text-emerald-700 font-medium">
+                      Previous ₹{Number(selectedPrevDonation.amount || 0).toFixed(2)} + ₹
+                      {(Number(balAmount) > 0 ? Number(balAmount) : 0).toFixed(2)} ={' '}
+                      <strong className="tabular-nums">
+                        ₹
+                        {(
+                          Number(selectedPrevDonation.amount || 0) +
+                          (Number(balAmount) > 0 ? Number(balAmount) : 0)
+                        ).toFixed(2)}
+                      </strong>{' '}
+                      on the leaderboard.
+                    </p>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Display Name on Leaderboard (Optional)
@@ -444,6 +583,15 @@ export default function Donate() {
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Processing Donation...</span>
                   </>
+                ) : addToPrevious && selectedPrevDonation ? (
+                  <span>
+                    Add ₹{Number(balAmount || 0).toFixed(2)} (New Total ₹
+                    {(
+                      Number(selectedPrevDonation.amount || 0) +
+                      (Number(balAmount) > 0 ? Number(balAmount) : 0)
+                    ).toFixed(2)}
+                    )
+                  </span>
                 ) : (
                   <span>Donate ₹{Number(balAmount || 0).toFixed(2)} from Balance</span>
                 )}
